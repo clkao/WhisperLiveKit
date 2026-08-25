@@ -56,6 +56,25 @@ that make zh->en captioning work on Apple Silicon without the AlignAtt sidecar.
 - native overlay client: `whisperlivekit/overlay.py` (ported from livecaption)
   + a client driver consuming the WLK stream.
 
+## implementation
+
+The worker builds in a dedicated worktree branched from the active feature
+branch (`feat/apple-silicon-backends`). The worktree is the code repo checkout;
+FindGitRoot climbs to the WLK root, so changes land in the code repo, not the
+spec repo. Work against the acceptance criteria in the task body and the
+dispatch checklist. Commit on the worktree branch. Do not rebase or merge to
+`main` from the worktree — the validation gate and the `pr-merge` mod own that.
+
+## validation
+
+A fresh agent reviews the build against the acceptance criteria. Findings
+disposition under `## Review-finding disposition` on the task body. Zero
+unresolved accepted findings before `done`.
+
+## done
+
+The terminal stage. The `pr-merge` mod tracks the PR merge to `main`.
+
 ## Review-finding disposition
 
 Validation is a fresh-agent review against the acceptance criteria. Findings
