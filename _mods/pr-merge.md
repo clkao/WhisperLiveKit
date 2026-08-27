@@ -161,3 +161,36 @@ Set the entity's `pr` field to the PR number (e.g., `#57`). Report the PR to the
 **On decline:** Do NOT automatically fall back to local merge. Ask the captain how to proceed — options include local merge or leaving the branch unmerged. Only act on the captain's explicit choice.
 
 Do NOT archive yet. The entity stays at its current stage with `pr` set until the PR is merged. The FO handles advancement to the terminal stage and archival when it detects the merge through this portable startup or idle hook. A runtime may invoke the same hook check as a generic backstop; no host-specific reconcile class is required.
+
+## Workflow-local notes (WhisperLiveKit detached split-root)
+
+These supplement the shipped ceremony for this workflow's detached layout.
+
+### Remote setup (one-time)
+
+The code repo's `origin` is `QuentinFuxa/WhisperLiveKit` (upstream, read-mostly).
+Add a `fork` remote pointing at CL's fork for pushing feature branches:
+
+```
+git remote add fork https://github.com/<cl-fork>/WhisperLiveKit.git
+```
+
+Worktree branches push to `fork`; PRs open against `origin`.
+
+### Squash before PR
+
+Squash the worktree branch's implementation history into one clean commit
+before the merge ceremony. The PR commit message is the subject; the PR body
+follows the target repo's PR template (WhisperLiveKit's is at
+`.github/pull_request_template.md`: Summary / User impact / Validation /
+Checklist). Keep the commit message concise (subject + short body); the full
+template lives in the PR body, not the commit.
+
+### Stacked-PR worktree isolation
+
+Stacked PRs need separate worktrees. The ensign for an upper PR (PR2) must
+work in a worktree branched from the lower PR's squashed head, not in the
+main checkout. If the workflow has no spare worktree slot, the FO creates a
+temp worktree (`git worktree add`) for the rebuild and removes it after. Do
+not let two PR branches share a worktree — the working-tree files leak
+across the diff.
