@@ -1,23 +1,40 @@
 """The caption driver's display plumbing (``scripts/lc_terminal.py``).
 
-Two seams are covered here, both without loading a model or touching audio:
+Three seams are covered here, all without loading a model or touching audio:
 
   - the flag surface: the production command line parses, and the flags this
     base cannot honour are stated rather than silently accepted;
   - the overlay adapter: caption events reach the display model as TEXT (the
     overlay owns a ``CaptionDisplay``; it renders ``DisplayState`` and holds no
-    display policy of its own).
+    display policy of its own);
+  - the terminal view: the same model one screen down, printing
+    ``overlay.layout()``'s rows with the model's own styles as markers, and the
+    one-terminal line discipline that keeps those rows off the ``--mem``
+    readout's line.
+
+The terminal has no other source for a caption row — the FrontData snapshot path
+is gone from the driver — so these tests are also the record that the display
+consumers read the caption event stream and nothing else.
 
 ``overlay`` imports AppKit lazily, so the renderer is exercised headless: the
 model updates, the field writes are no-ops.
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import io
 import pathlib
+import re
+import threading
+import time
 
-from whisperlivekit.caption_display import PROVISIONAL, CaptionDisplay
+import pytest
+from rich.console import Console
+
+from whisperlivekit.caption_display import PROVISIONAL, CaptionDisplay, load_caption_events
 from whisperlivekit.caption_events import CaptionEvent
+from whisperlivekit.tui import _is_reword, replay
 
 DRIVER = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "lc_terminal.py"
 
@@ -140,3 +157,231 @@ def test_overlay_sink_state_is_the_model_state():
     sink.emit(_event("transcription_provisional", "镭射"))
     assert sink.state() == renderer.state()
     assert isinstance(renderer.state(), type(CaptionDisplay(hold_sec=0.0).state()))
+
+
+# ---------------------------------------------------------------------------
+# The terminal view (the no-overlay path's display consumer)
+# ---------------------------------------------------------------------------
+
+class _Clock:
+    """Deterministic seconds counter: the test pumps frames, nothing else moves.
+
+    Frozen between pumps, so no hold expires and each ``pump()`` is one frame of
+    the model the assertion is about.
+    """
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _terminal_view(hold_sec: float = 3.5):
+    """A terminal view on capture streams, with the model's clock under test control."""
+    driver = _driver()
+    out, status_out = io.StringIO(), io.StringIO()
+    lines = driver.TerminalLines(out=out, status_out=status_out)
+    view = driver.TerminalView(lines=lines, hold_sec=hold_sec, clock=_Clock())
+    return view, out, status_out
+
+
+def _rows(stream) -> list[str]:
+    return stream.getvalue().splitlines()
+
+
+def test_terminal_view_prints_the_model_rows_in_order():
+    """The terminal prints ``overlay.layout()``'s four parts as rows: the live
+    source partial, a committed source line out of the history, and the target
+    line as the model styles it — draft first, then committed."""
+    view, out, _ = _terminal_view()
+
+    view.emit(_event("transcription_provisional", "我們今天"))
+    view.pump()
+    assert _rows(out) == ["[zh*] 我們今天"]
+
+    view.emit(_event("transcription_final", "我們今天"))
+    view.pump()
+    # the commit retires the row the reader was watching into the history; the
+    # model owns the live row, so no second partial is printed
+    assert _rows(out) == ["[zh*] 我們今天", "[zh] 我們今天"]
+
+    view.emit(_event("translation_provisional", "Today we discuss laser."))
+    view.pump()
+    view.emit(_event("translation_final", "Today we discuss laser."))
+    view.pump()
+    rows = _rows(out)
+    assert rows[-2] == "[en*] Today we discuss laser."
+    assert rows[-1] == "[en] Today we discuss laser."
+
+
+def test_terminal_view_marks_a_corrected_target_run():
+    """``FINAL_ADD`` gets its own marker: the model's third style survives in the
+    terminal even though the window's projection collapses it to ``COMMITTED``."""
+    view, out, _ = _terminal_view()
+
+    view.emit(_event("translation_provisional", "Today we discuss laser. And more"))
+    view.pump()
+    view.emit(_event("translation_provisional", "Today, we discuss lasers. And more"))
+    view.pump()
+
+    row = _rows(out)[-1]
+    assert row.startswith("[en+]")
+    assert "[en]" in row
+    # the unchanged words keep the committed marker; the correction is flagged
+    assert row == "[en+] Today,[en] we discuss[en+] lasers."
+
+
+def test_terminal_view_prints_from_its_own_frame_clock():
+    """A live session has no FrontData callback driving it: the view's frame clock
+    advances the model and prints the rows."""
+    view, out, _ = _terminal_view()
+    view.start()
+    try:
+        view.emit(_event("translation_final", "Today we discuss laser."))
+        deadline = time.monotonic() + 2.0
+        while "[en]" not in out.getvalue() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        view.stop()
+    assert "[en] Today we discuss laser." in out.getvalue()
+
+
+def test_a_caption_row_never_occupies_the_status_readout_line():
+    """The ``--mem`` readout and a caption row share one terminal, so the readout
+    erases its own row before drawing and a row erases it before printing: the
+    readout's text is never left under a caption, and a caption always starts at
+    column 0 on a line of its own."""
+    driver = _driver()
+    out, status_out = io.StringIO(), io.StringIO()
+    lines = driver.TerminalLines(out=out, status_out=status_out)
+
+    lines.status("MLX active 1.00G")
+    assert status_out.getvalue() == "\r\033[KMLX active 1.00G"
+
+    lines.row("[en] Today.")
+    # the readout's row is erased and left behind: the caption is on the next one
+    assert status_out.getvalue() == "\r\033[KMLX active 1.00G\r\033[K\n"
+    assert out.getvalue() == "[en] Today.\n"
+
+    # the readout erases its own row before the next draw (no stale tail)
+    lines.status("MLX active 0.50G")
+    assert status_out.getvalue().endswith("\r\033[KMLX active 0.50G")
+    lines.clear_status()
+    assert status_out.getvalue().endswith("\r\033[K")
+
+
+def test_the_mic_stop_bridge_polls_the_event_on_the_loop_thread():
+    """Ctrl-C reaches the mic session through a polled event, not a pool thread:
+    ``Event.wait`` is not interruptible and its waiter outlived the loop."""
+    driver = _driver()
+    stop_event = threading.Event()
+    threading.Timer(0.05, stop_event.set).start()
+    started = time.monotonic()
+    asyncio.run(driver._await_thread_stop(stop_event))
+    assert time.monotonic() - started < 1.0
+
+
+# ---------------------------------------------------------------------------
+# View parity: one model state, two renderers
+# ---------------------------------------------------------------------------
+
+GOLDEN_DIR = pathlib.Path(__file__).parent / "golden"
+GOLDENS = sorted(GOLDEN_DIR.glob("*.jsonl"))
+
+# The pacing the TUI and overlay tests use, so all three views look at the same
+# model frames for the same stream.
+HOLD = 3.5
+PACE = 0.3
+DRAIN = 30.0
+
+# A target row's markers. Peeling them leaves the model's text.
+_TARGET_MARKER_RE = re.compile(r"\[en\*\]|\[en\+\]|\[en\]")
+
+
+def _replay_through_the_terminal(path):
+    """Every row the terminal view printed for a golden, same pacing as the TUI."""
+    clock = _Clock()
+    out = io.StringIO()
+    view = _driver().TerminalView(lines=_driver().TerminalLines(out=out, status_out=io.StringIO()),
+                                 hold_sec=HOLD, clock=clock)
+    for event in load_caption_events(path):
+        clock.advance(PACE)
+        view.emit(event)
+        view.pump()
+    for _ in range(int(DRAIN / 0.1)):
+        clock.advance(0.1)
+        view.pump()
+    return out.getvalue().splitlines()
+
+
+def _target_text(rows):
+    """The target text the terminal showed, folded the way a reader keeps it.
+
+    A terminal scrollback is append-only, so the rows are the model's line
+    history: a committed row is one caption, a draft row (any ``[en*]``) is not a
+    caption yet, an in-place reword amends the line it reworded (``_is_reword``,
+    the same heuristic the TUI uses for the line identity ``DisplayState`` does
+    not carry), and a repeat of a line already shown is not a second caption.
+    """
+    lines = []
+    for row in rows:
+        if not row.startswith("[en"):
+            continue
+        if "[en*]" in row:
+            continue  # a dim draft is not a caption the reader keeps
+        text = _TARGET_MARKER_RE.sub("", row).strip()
+        if lines and _is_reword(lines[-1], text):
+            lines[-1] = text
+        elif text not in lines and (not lines or lines[-1] != text):
+            lines.append(text)
+    return lines
+
+
+@pytest.mark.parametrize("golden", GOLDENS, ids=lambda path: path.stem)
+def test_terminal_target_text_matches_the_tui_scrollback(golden):
+    """View parity: the terminal and the TUI render the same model state, so they
+    carry the same target text in the same order for the same stream.
+
+    This is what makes the display model an abstraction rather than one view's
+    private helper: both views are fed the same ``CaptionEvent`` stream into
+    their own ``CaptionDisplay``, and a disagreement here is a view or layout
+    defect, not a difference of taste.
+    """
+    terminal = _target_text(_replay_through_the_terminal(golden))
+    tui = replay(load_caption_events(golden),
+                 Console(file=io.StringIO(), force_terminal=False, width=120),
+                 hold=HOLD, pace=PACE, drain_seconds=DRAIN).history_lines()
+    assert terminal, f"{golden.stem}: the terminal should show a caption"
+    assert terminal == tui
+
+
+def test_the_driver_has_no_frontdata_display_path():
+    """The driver's only terminal renderer is the event-driven view: the deleted
+    ``TerminalSink`` read ``TestState.lines``/``buffer_transcription`` and would
+    let the terminal work with the caption event tap severed, which is exactly
+    the fallback that makes the demonstration worthless."""
+    driver = _driver()
+    assert not hasattr(driver, "TerminalSink")
+    assert hasattr(driver.TerminalView, "emit")
+    assert hasattr(driver.TerminalView, "state")
+
+
+def test_a_severed_tap_leaves_the_terminal_with_nothing_to_print():
+    """Sabotage proof, in test form: ``caption_display=None`` gives the pipeline's
+    tap no sink, so the events never leave the pipeline and the terminal view —
+    which reads the model and nothing else — prints no row at all. There is no
+    FrontData fallback left to rescue the display."""
+    from whisperlivekit.caption_events import EventTap
+
+    tap = EventTap(sink=None)
+    tap.translation_final(1.0, "Today we discuss lasers.")
+    tap.transcription_provisional(1.1, "镭射")
+
+    view, out, _ = _terminal_view()
+    view.pump()
+    assert out.getvalue() == ""
+    assert view.state().current == [] and view.state().partial == ""

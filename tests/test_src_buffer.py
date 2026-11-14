@@ -1,11 +1,14 @@
 """The one helper left in ``src_buffer.py`` (the source-row sentence test).
 
-``ends_sentence`` is what the terminal driver asks about a grown cumulative
-source line: has it landed a whole sentence, so the suffix may print on its own
-(``scripts/lc_terminal.py:TerminalSink``). The overlay's reading buffer — the
-second copy of the source row rule, with its own promote/freeze bookkeeping — is
-gone; the caption display model owns that rule now (``DisplayState.partial``,
-``tests/test_caption_display.py``, and the overlay layout tests).
+``ends_sentence`` answers "does this text end a sentence?" for either script.
+The terminal driver's print sink used it to decide when a grown cumulative source
+line had landed a whole sentence, so its suffix could print on its own; that sink
+is gone (``scripts/lc_terminal.py`` now renders the display model's rows), which
+makes these tests the predicate's only caller. The overlay's reading buffer — the
+second copy of the source row rule, with its own promote/freeze bookkeeping — was
+removed earlier for the same reason: the caption display model owns that rule
+now (``DisplayState.partial``, ``tests/test_caption_display.py``, and the overlay
+layout tests).
 """
 
 

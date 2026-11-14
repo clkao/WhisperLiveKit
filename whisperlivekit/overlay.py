@@ -9,13 +9,17 @@ monotonic source, scroll-up, expiry) stays in the model.
 
 The projection from model to screen is a pure function, ``layout(state,
 history) -> Layout``: the committed source lines, the live source row, the
-previous target line and the active target line, each as plain text plus a
-resolved style name (``DRAFT`` dim / ``COMMITTED`` bright). ``OverlayRenderer``
-draws what ``layout`` returns and decides nothing else; ``reveal_steps`` is the
-one piece of view policy left (how much of a grown line appears at once). Both
-are AppKit-free and unit-tested in ``tests/test_overlay_layout.py`` — a view that
-re-derived "is this provisional?", "did the line extend or was it rewritten?"
-from string prefixes is what this seam removed.
+previous target line and the active target line, each as plain text plus the
+model's own style tag per run (``PROVISIONAL`` / ``FINAL_SAME`` /
+``FINAL_ADD``). The projection carries the state faithfully and each renderer
+applies its own filter: the window's palette collapses the three tags to two
+tones (``DRAFT`` dim / ``COMMITTED`` bright), the terminal prints a marker per
+tag. ``OverlayRenderer`` draws what ``layout`` returns and decides nothing else;
+``reveal_steps`` is the one piece of view policy left (how much of a grown line
+appears at once). Both are AppKit-free and unit-tested in
+``tests/test_overlay_layout.py`` — a view that re-derived "is this provisional?",
+"did the line extend or was it rewritten?" from string prefixes is what this
+seam removed.
 
 Design:
 - One NSWindow, borderless, transparent, draggable, level 27 (above
@@ -119,16 +123,18 @@ def _segments_text(segments: list) -> str:
 
 # ---- the layout: DisplayState -> the rows the window draws (no AppKit) ----
 
-# The window's visual vocabulary. The model publishes three span tags
-# (PROVISIONAL / FINAL_SAME / FINAL_ADD); the window's grammar is two — dim is a
-# draft, bright is committed — because the draft already grew by append and a
-# third colour read as noise.
+# The window's palette. ``layout()`` hands over the model's three span tags
+# (PROVISIONAL / FINAL_SAME / FINAL_ADD) unchanged, so any renderer can apply its
+# own filter; the window's grammar is two tones — dim is a draft, bright is
+# committed — because the draft already grew by append and a third colour read as
+# noise on screen. The collapse therefore happens at the colour step
+# (``_TONES``), not in the projection.
 DRAFT = "draft"
 COMMITTED = "committed"
-_STYLE_NAMES = {PROVISIONAL: DRAFT, FINAL_SAME: COMMITTED, FINAL_ADD: COMMITTED}
+_TONES = {PROVISIONAL: DRAFT, FINAL_SAME: COMMITTED, FINAL_ADD: COMMITTED}
 
-# The row fonts (pt) and the brightness each resolved style renders at: the
-# history row sits back so the active line owns the eye.
+# The row fonts (pt) and the brightness each tone renders at: the history row
+# sits back so the active line owns the eye.
 TARGET_FONT_PT = 42.0
 PREV_FONT_PT = 28.0
 _TARGET_WHITE = {DRAFT: 0.55, COMMITTED: 1.0}
@@ -137,7 +143,7 @@ _PREV_WHITE = {DRAFT: 0.5, COMMITTED: 0.8}
 
 @dataclass(frozen=True)
 class Run:
-    """One styled text run: a model span with its tag resolved to a style name."""
+    """One styled text run: a model span with its style tag carried verbatim."""
     text: str
     style: str
 
@@ -163,8 +169,8 @@ def runs_text(runs: Sequence[Run]) -> str:
 
 
 def _runs(spans) -> Tuple[Run, ...]:
-    """The model's spans as runs, in order (empty spans dropped)."""
-    return tuple(Run(span.text, _STYLE_NAMES[span.style]) for span in spans if span.text)
+    """The model's spans as runs, in order (empty spans dropped), style and all."""
+    return tuple(Run(span.text, span.style) for span in spans if span.text)
 
 
 def _truncate(runs: Sequence[Run], n: int) -> Tuple[Run, ...]:
@@ -211,7 +217,8 @@ def layout(state: DisplayState, history: Sequence[str] = ()) -> Layout:
     Pure: the same state and history always give the same layout, with no clock
     and no AppKit. Every display decision was made by the model — which text is
     provisional, where a sentence ends, when a committed line scrolls up, how
-    long it holds; this only names the four parts the window has rows for.
+    long it holds; this only names the four parts a renderer has rows for, with
+    each run carrying its model style tag verbatim (the renderer filters).
     """
     return Layout(history=tuple(history), source=state.partial,
                   prev=_runs(state.prev), current=_runs(state.current))
@@ -571,10 +578,12 @@ class OverlayRenderer:
         )
 
     def _attributed(self, runs: Sequence[Run], size: float, whites: dict):
-        """Runs -> a styled NSAttributedString, each run in its own style's
-        colour. ``whites`` maps a resolved style name to its calibrated white
-        level (dim draft, bright committed). None when there is nothing to draw
-        (no window, no runs)."""
+        """Runs -> a styled NSAttributedString, each run in its tone's colour.
+
+        This is the window's filter: the run carries the model's style tag, and
+        ``_TONES`` collapses the three tags onto the two tones the window has
+        (``whites`` maps a tone to its calibrated white level — dim draft, bright
+        committed). None when there is nothing to draw (no window, no runs)."""
         if not runs or AppKit is None:
             return None
         font = AppKit.NSFont.systemFontOfSize_weight_(size, AppKit.NSFontWeightBold)
@@ -587,7 +596,7 @@ class OverlayRenderer:
             attrs = {
                 "NSFont": font,
                 "NSColor": AppKit.NSColor.colorWithCalibratedWhite_alpha_(
-                    whites[run.style], 1.0),
+                    whites[_TONES[run.style]], 1.0),
                 "NSParagraphStyle": para,
             }
             mut.appendAttributedString_(

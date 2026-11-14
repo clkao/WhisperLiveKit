@@ -7,15 +7,26 @@ In-process: no server, no WebSocket. Builds the pipeline through
   --backend mlx-qwen3-asr   pure-MLX Qwen3-ASR streaming ASR
   --translation-backend      mlx-llm-mt (generic decoder-LLM MT via mlx-lm)
 
-Two display paths, both consuming the same session:
+Two display paths, one display model. ``--overlay`` decides whether there is a
+window as well as the terminal:
 
-  --overlay OFF  the print-based terminal sink (``TerminalSink``): committed
-                 source lines and their translation, plus a ``--mem`` status
-                 line on stderr.
-  --overlay ON   the native macOS caption window (``OverlayRenderer``), fed
-                 from the caption event stream (``--overlay-mode target`` shows
-                 the target rows only). The terminal keeps printing through the
-                 same print-based sink.
+  --overlay OFF  the terminal view (``TerminalView``) is the only consumer of
+                 the caption event stream: it owns a ``CaptionDisplay``, the
+                 pipeline's event tap feeds it, and it prints
+                 ``overlay.layout()``'s rows marked with the model's own styles,
+                 plus a ``--mem`` readout on stderr.
+  --overlay ON   the native macOS caption window (``OverlayRenderer``, which
+                 owns its own ``CaptionDisplay``) draws the same stream, and the
+                 terminal view runs beside it over the same events
+                 (``--overlay-mode target`` keeps the window to the target rows).
+
+The terminal has no other source for a caption row: it never reads the FrontData
+snapshot's lines or translations, so a row it prints is evidence that the
+caption event stream carried it.
+
+Either way the terminal rows and the ``--mem`` readout share one terminal, so
+both go through one line discipline (``TerminalLines``): rows are written at
+column 0 on lines of their own, and the readout erases its own line.
 
 The overlay path is the production target:
 
@@ -64,7 +75,13 @@ logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 # here, so silence that one logger without hiding real whisperlivekit warnings.
 logging.getLogger("whisperlivekit.backend_support").setLevel(logging.ERROR)
 
-from whisperlivekit.src_buffer import ends_sentence  # noqa: E402
+from whisperlivekit.caption_display import (  # noqa: E402
+    FINAL_ADD,
+    FINAL_SAME,
+    PROVISIONAL,
+    CaptionDisplay,
+)
+from whisperlivekit.overlay import layout  # noqa: E402
 from whisperlivekit.test_harness import TestHarness  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -87,6 +104,22 @@ def _fix_sentence_spacing(text: str) -> str:
     Hunyuan MT joins consecutive sentences without one ("...tissue.Reduce
     damage..."). Display-path only; the transcript keeps the raw MT bytes."""
     return re.sub(r"([.!?])([A-Z])", r"\1 \2", text)
+
+
+def _convert_source(converter, text: str) -> str:
+    """--opencc on the display path: ASR text as the reader should see it.
+
+    MT keeps the raw ASR output: the calibration heads were measured against it,
+    and converting MT input is a pipeline change, not a display one (see
+    ``main``)."""
+    return converter.convert(text) if (converter and text) else text
+
+
+def _convert_target(converter, text: str) -> str:
+    """--opencc for a zh-family target, plus the sentence-spacing repair."""
+    if not text:
+        return text
+    return _fix_sentence_spacing(converter.convert(text) if converter else text)
 
 
 # ---------------------------------------------------------------------------
@@ -130,15 +163,86 @@ def _make_engine_kwargs(args) -> dict:
 # Sinks (terminal print + overlay)
 # ---------------------------------------------------------------------------
 
+# Erase the current row and return the cursor to column 0.
+_ERASE_LINE = "\r\033[K"
+
+
+class TerminalLines:
+    """The driver's terminal-line discipline: two writers, never one line.
+
+    Two producers write to the same terminal and used to share a physical line:
+    the ``--mem`` readout drew with ``\\r`` and no erase (leaving the cursor
+    mid-row) and the caption print began with no newline, so ``[en] ...`` landed
+    on top of the readout. This owns the lock and the escape sequence.
+
+    ``row()`` writes an append-only row at column 0 and terminates it, so the
+    cursor always ends on a fresh line; a readout that is on screen is erased
+    first, with a newline, so caption text never reuses the readout's row.
+    ``status()`` erases its own row before drawing — a shorter readout must not
+    leave the tail of a longer one — and leaves the cursor on it, where the next
+    ``row()`` erases it. The pad-to-120 hack the readout needed is gone:
+    ``\\r\\033[K`` clears whatever was there.
+    """
+
+    def __init__(self, out=None, status_out=None) -> None:
+        # Streams are resolved on write, not captured here: a test that swaps
+        # ``sys.stdout`` after this object exists still reaches the right one.
+        self._out = out
+        self._status_out = status_out
+        self._lock = threading.Lock()
+        self._status_drawn = False
+
+    def row(self, text: str, stream=None) -> None:
+        """Write one row (a caption line or a notice) on a line of its own."""
+        with self._lock:
+            if self._status_drawn:
+                status_out = self._status_stream()
+                status_out.write(_ERASE_LINE + "\n")
+                status_out.flush()
+                self._status_drawn = False
+            out = stream if stream is not None else (self._out or sys.stdout)
+            out.write(text.rstrip("\n") + "\n")
+            out.flush()
+
+    def status(self, text: str) -> None:
+        """Redraw the in-place readout on its own row."""
+        with self._lock:
+            status_out = self._status_stream()
+            status_out.write(_ERASE_LINE + text)
+            status_out.flush()
+            self._status_drawn = True
+
+    def clear_status(self) -> None:
+        """Erase the readout (no redraw). Safe when nothing was drawn."""
+        with self._lock:
+            if not self._status_drawn:
+                return
+            status_out = self._status_stream()
+            status_out.write(_ERASE_LINE)
+            status_out.flush()
+            self._status_drawn = False
+
+    def _status_stream(self):
+        return self._status_out or sys.stderr
+
+
+# The process's one terminal. A module-level object rather than a parameter
+# threaded through every notice: there is exactly one terminal, and the
+# discipline only means anything if every writer shares it.
+LINES = TerminalLines()
+
+
 class StatsTracker:
     """Live status line on stderr: ASR/MT latency EWMA, MLX memory, commit/emit counts.
 
-    Prints one line per second using ``\\r`` (carriage-return overwrite) so the status
-    stays in place without scrolling the caption text above it. Enabled by ``--stats``
-    or ``--mem``; off by default (no output, no thread).
+    Prints one readout per second in place, through the terminal's line
+    discipline (``TerminalLines.status``) so it never shares a line with a
+    caption row. Enabled by ``--stats`` or ``--mem``; off by default (no output,
+    no thread).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, lines=None) -> None:
+        self._lines = lines if lines is not None else LINES
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -169,8 +273,15 @@ class StatsTracker:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
-            # clear the status line so the shell prompt lands on a fresh line
-            print("\r" + " " * 120 + "\r", end="", flush=True, file=sys.stderr)
+        # clear the readout so the shell prompt lands on a fresh line
+        self._lines.clear_status()
+
+    def erase_line(self) -> None:
+        """Erase the readout without joining the thread.
+
+        For leaving the process before the thread can be joined (a second
+        Ctrl-C on a wedged shutdown)."""
+        self._lines.clear_status()
 
     # ---- hooks (called from the sink on each state update) ----
     def on_partial(self, _text: str) -> None:
@@ -219,83 +330,166 @@ class StatsTracker:
 
     def _loop(self) -> None:
         while not self._stop.wait(1.0):
-            line = self._line()
-            # Pad to clear trailing chars from a previous longer line.
-            # Terminal width is typically 80+; 120 is a safe pad ceiling.
-            pad = max(0, 120 - len(line))
-            print(f"\r{line}{' ' * pad}", end="", flush=True, file=sys.stderr)
+            self._lines.status(self._line())
 
 
-class TerminalSink:
-    """Print-based sink: one line per committed source clause and per translation.
+# The model's three style tags as terminal markers. The window collapses the
+# last two to one tone in its palette; a terminal has room for the third, which
+# is the "filtered view" difference between the two renderers.
+_STYLE_MARKERS = {PROVISIONAL: "[en*]", FINAL_SAME: "[en]", FINAL_ADD: "[en+]"}
 
-    Driven from ``TestHarness.on_update`` (the FrontData snapshot path), so it
-    works with or without a display consumer on the event stream. Line text
-    grows cumulatively inside one utterance, hence the appended-sentence rule:
-    the new suffix prints as its own line once it ends a sentence, instead of
-    waiting for the whole utterance (CL: 'missing the 1st of the second
-    sentence').
 
-    When *stats* is provided, records ASR/MT latency samples and commit/emit
-    counts on each state update; the StatsTracker thread prints a live status
-    line to stderr. When *opencc* is set, converts ASR text for display. When
-    *target_opencc* is set, converts MT output for display (zh-family targets).
+def _marked_row(runs) -> str:
+    """One target row: each run prefixed with the marker for its model style.
+
+    ``layout()`` carries the style tags verbatim, so the terminal maps three
+    tags onto three markers with no second read of the model state.
+    """
+    parts = []
+    for run in runs:
+        sep = "" if run.text[:1].isspace() else " "
+        parts.append(f"{_STYLE_MARKERS[run.style]}{sep}{run.text}")
+    return "".join(parts).strip()
+
+
+class TerminalView:
+    """The terminal view over the caption display model.
+
+    The same seam the window uses, one screen down: it owns a
+    ``CaptionDisplay`` (hold-drain, draft-to-final promotion, sentence
+    partitioning, monotonic source) and prints ``overlay.layout()``'s four parts
+    as append-only rows, because a terminal scrollback cannot rewrite a line:
+
+      history  committed source lines       -> ``[zh] <line>``
+      source   the live ASR partial         -> ``[zh*] <partial>``
+      prev     the previous target line     -> marked runs
+      current  the active target line       -> marked runs
+
+    The target rows carry the model's own style as a marker:
+
+      ``[en*]`` PROVISIONAL  a dim draft, not committed
+      ``[en]``  FINAL_SAME   committed
+      ``[en+]`` FINAL_ADD    committed after a correction
+
+    A row changes in place in the model, but a printed row cannot: the view
+    remembers what it printed and prints a row again only when its text changed.
+    ``emit`` is the ``EventSink`` entry point; the frame clock (``start``) advances
+    the model on its own thread, so emit/state/pump share one lock — the model is
+    single-threaded.
     """
 
-    def __init__(self, stats=None, opencc_conv=None, target_opencc=None):
-        self._seen_transl = set()
-        self._printed_line = set()   # cumulative zh already printed
-        self._lang = "en"
+    FRAME_SEC = 0.1
+
+    def __init__(self, lines=None, stats=None, opencc_conv=None,
+                 target_opencc=None, hold_sec=3.5, clock=None):
+        self._lines = lines if lines is not None else LINES
         self._stats = stats
         self._opencc = opencc_conv
         self._target_opencc = target_opencc
+        self._model = (CaptionDisplay(hold_sec=hold_sec) if clock is None
+                       else CaptionDisplay(hold_sec=hold_sec, clock=clock))
+        # The source lines already printed, oldest first: a commit retires the
+        # model's live row into this list (what ``OverlayRenderer.final`` does
+        # for the window). ``layout()`` reports it as the history part.
+        self._history: list[str] = []
+        self._printed_history = 0
+        self._printed_source = ""
+        self._printed_prev = ""
+        self._printed_current = ""
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
-    def _cc_src(self, text):
-        return self._opencc.convert(text) if (self._opencc and text) else text
+    # ---- lifecycle ----
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._drain, daemon=True,
+                                        name="lc-terminal-view")
+        self._thread.start()
 
-    def _cc_target(self, text):
-        if not text:
-            return text
-        out = self._target_opencc.convert(text) if self._target_opencc else text
-        return _fix_sentence_spacing(out)
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
 
-    def __call__(self, state):
-        partial = (state.buffer_transcription or "").strip()
-        if partial:
+    def _drain(self) -> None:
+        """Frame clock: advance the model and print the rows that changed."""
+        while not self._stop.wait(self.FRAME_SEC):
+            self.pump()
+
+    # ---- event feed (the EventSink contract) ----
+    def emit(self, event) -> None:
+        """Route one caption event to the model, as text.
+
+        The source commit retires the row the reader was watching into the
+        printed history and clears the model's live row (the model owns the
+        partial; the event's own text is one ASR segment of it).
+        """
+        kind = event.type
+        if kind == "transcription_provisional":
+            text = _convert_source(self._opencc, event.text)
             if self._stats is not None:
-                self._stats.on_partial(partial)
-            print(f"\r[zh*] {self._cc_src(partial)[:100]}", end="", flush=True)
-        for line in state.lines:
-            txt = (line.get("text") or "").strip()
-            tr = (line.get("translation") or "").strip()
-            if txt:
-                # FrontData line text GROWS cumulatively; print once complete,
-                # then print only appended sentence(s) as they land (they must
-                # not vanish into the seen-set — CL: missing-sentence bug)
-                if txt not in self._printed_line and not any(
-                        txt.startswith(p) for p in self._printed_line):
-                    self._printed_line.add(txt)
-                    if self._stats is not None:
-                        self._stats.on_commit()
-                    print(f"\n[zh] {self._cc_src(txt)}")
-                else:
-                    prev = next((p for p in self._printed_line
-                                 if txt.startswith(p)), "")
-                    if len(txt) > len(prev):
-                        suffix = txt[len(prev):]
-                        if ends_sentence(suffix):
-                            # replace the printed set with the grown cumulative
-                            self._printed_line = {
-                                p for p in self._printed_line if p != prev}
-                            self._printed_line.add(txt)
-                            if self._stats is not None:
-                                self._stats.on_commit()
-                            print(f"\n[zh] {self._cc_src(suffix)}")
-            if tr and tr not in self._seen_transl:
-                self._seen_transl.add(tr)
-                if self._stats is not None:
-                    self._stats.on_emit()
-                print(f"[{self._lang}] {self._cc_target(tr)}")
+                self._stats.on_partial(text)
+            with self._lock:
+                self._model.set_partial(text)
+        elif kind == "transcription_final":
+            with self._lock:
+                current = self._model.state().partial
+                if current:
+                    self._history.append(current)
+                self._model.clear_partial()
+            if self._stats is not None:
+                self._stats.on_commit()
+        elif kind == "translation_provisional":
+            text = _convert_target(self._target_opencc, event.text)
+            if self._stats is not None:
+                self._stats.on_emit()
+            with self._lock:
+                self._model.preview(text)
+        elif kind == "translation_final":
+            text = _convert_target(self._target_opencc, event.text)
+            if self._stats is not None:
+                self._stats.on_emit()
+            with self._lock:
+                self._model.translation(text)
+
+    def state(self):
+        """The model's current state without advancing its clock (a snapshot:
+        ``TestHarness`` attaches it to every ``TestState`` it publishes)."""
+        with self._lock:
+            return self._model.state()
+
+    # ---- the frame ----
+    def pump(self):
+        """Advance the model one frame and print what changed; None if nothing.
+
+        The drain thread calls it on a timer; a test calls it directly."""
+        with self._lock:
+            state = self._model.tick()
+            if state is None:
+                return None
+            self._print_frame(layout(state, self._history))
+            return state
+
+    def _print_frame(self, frame) -> None:
+        """Print the rows this frame changed, oldest first (caller holds the lock)."""
+        for line in frame.history[self._printed_history:]:
+            self._lines.row(f"[zh] {line}")
+        self._printed_history = len(frame.history)
+        source = f"[zh*] {frame.source}" if frame.source else ""
+        if source != self._printed_source:
+            if source:
+                self._lines.row(source)
+            self._printed_source = source
+        prev = _marked_row(frame.prev)
+        if prev != self._printed_prev:
+            if prev:
+                self._lines.row(prev)
+            self._printed_prev = prev
+        current = _marked_row(frame.current)
+        if current != self._printed_current:
+            if current:
+                self._lines.row(current)
+            self._printed_current = current
 
 
 class OverlaySink:
@@ -316,13 +510,10 @@ class OverlaySink:
         self._target_opencc = target_opencc
 
     def _cc_src(self, text):
-        return self._opencc.convert(text) if (self._opencc and text) else text
+        return _convert_source(self._opencc, text)
 
     def _cc_target(self, text):
-        if not text:
-            return text
-        out = self._target_opencc.convert(text) if self._target_opencc else text
-        return _fix_sentence_spacing(out)
+        return _convert_target(self._target_opencc, text)
 
     def emit(self, event) -> None:
         if event.type == "transcription_provisional":
@@ -339,16 +530,51 @@ class OverlaySink:
         return self._r.state()
 
 
+class _EventFanOut:
+    """``EventSink``: deliver each caption event to more than one display.
+
+    ``AudioProcessor``'s tap carries ONE display consumer (its own fan-out
+    composes that consumer with the optional ``--event-log`` recording), and
+    ``--overlay`` wants two views of the same stream: the window and the
+    terminal. Each owns a ``CaptionDisplay`` and is fed the same events, so
+    neither reads a second source and either can be removed without the other
+    noticing. ``state()`` answers with the first consumer's state, which is what
+    ``TestHarness`` attaches to each ``TestState``; the caller orders the
+    consumers so the primary one (the window in ``--overlay``) answers.
+    """
+
+    def __init__(self, *displays) -> None:
+        self._displays = displays
+
+    def emit(self, event) -> None:
+        for display in self._displays:
+            display.emit(event)
+
+    def state(self):
+        return self._displays[0].state()
+
+
 # ---------------------------------------------------------------------------
 # Runners
 # ---------------------------------------------------------------------------
 
-async def run_file(args, caption_display=None, on_state=None, stop_event=None):
+async def _await_thread_stop(stop_event):
+    """Wait for the thread-side stop event on the loop thread.
+
+    ``asyncio.to_thread(stop_event.wait)`` was the obvious bridge and the wrong
+    one: ``Event.wait`` is not interruptible, so the waiter outlived the loop and
+    the executor's shutdown joined it for ~300s (see ``run_file``). Polling costs
+    one wakeup per interval and exits with the loop, so Ctrl-C reaches the sink
+    in well under a second.
+    """
+    while not stop_event.is_set():
+        await asyncio.sleep(0.02)
+
+
+async def run_file(args, caption_display=None, stop_event=None):
     import contextlib
     kwargs = _make_engine_kwargs(args)
     async with TestHarness(caption_display=caption_display, **kwargs) as h:
-        if on_state is not None:
-            h.on_update(on_state)
         feed_task = asyncio.ensure_future(h.feed(args.audio, speed=1.0))
         # ^C-clean without a helper thread: poll the stop event while the feed
         # runs. A to_thread(Event.wait) waiter would outlive the loop (Event.wait
@@ -356,7 +582,7 @@ async def run_file(args, caption_display=None, on_state=None, stop_event=None):
         # 300s — the process never exited after a normal completion.
         while not feed_task.done():
             if stop_event is not None and stop_event.is_set():
-                print("\n[file] interrupt: flushing and exiting", file=sys.stderr, flush=True)
+                LINES.row("[file] interrupt: flushing and exiting", stream=sys.stderr)
                 feed_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await feed_task
@@ -369,7 +595,7 @@ async def run_file(args, caption_display=None, on_state=None, stop_event=None):
         await h.finish(timeout=180)
 
 
-async def run_mic(args, caption_display=None, on_state=None, stop_event=None):
+async def run_mic(args, caption_display=None, stop_event=None):
     import sounddevice as sd
 
     SAMPLE_RATE = 16000
@@ -400,10 +626,10 @@ async def run_mic(args, caption_display=None, on_state=None, stop_event=None):
                 if ch == " ":
                     if paused.is_set():
                         paused.clear()
-                        print("\r[asr] resumed", end="", flush=True)
+                        LINES.row("[asr] resumed")
                     else:
                         paused.set()
-                        print("\r[asr] paused (press space to resume)", end="", flush=True)
+                        LINES.row("[asr] paused (press space to resume)")
         except Exception:  # noqa: BLE001 -- key controls are best-effort
             pass
         finally:
@@ -428,59 +654,65 @@ async def run_mic(args, caption_display=None, on_state=None, stop_event=None):
             lambda: asyncio.ensure_future(h._processor.process_audio(pcm))
         )
         if status:
-            print(f"[mic-diag] stream status: {status}", file=sys.stderr, flush=True)
+            LINES.row(f"[mic-diag] stream status: {status}", stream=sys.stderr)
         # Amplitude probe: silent input (wrong device / missing TCC) delivers
         # chunks that never trigger VAD -> zero tokens with a live heartbeat.
         if _mic_chunks[0] % 10 == 0:
             peak = float(abs(indata).max()) if indata.size else 0.0
-            print(f"[mic-diag] chunk {_mic_chunks[0]} peak={peak:.3f}", file=sys.stderr, flush=True)
+            LINES.row(f"[mic-diag] chunk {_mic_chunks[0]} peak={peak:.3f}",
+                      stream=sys.stderr)
 
     async def _heartbeat():
         # Event-loop liveness probe: if this stops printing, the loop is
         # blocked (not the mic). Prints every 5s to stderr.
         for i in range(1, 100000):
             await asyncio.sleep(5)
-            print(f"[hb] loop alive {i*5}s · mic_cb={_mic_chunks[0]} chunks", file=sys.stderr, flush=True)
+            LINES.row(f"[hb] loop alive {i*5}s · mic_cb={_mic_chunks[0]} chunks",
+                      stream=sys.stderr)
 
     async with TestHarness(caption_display=caption_display, **kwargs) as h:
-        if on_state is not None:
-            h.on_update(on_state)
+        interrupted = False
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
                            blocksize=CHUNK, callback=audio_cb):
-            # Ready signal on stderr so the StatsTracker status line (also
-            # stderr) doesn't clobber it, and so it's unambiguous that the mic
-            # stream is open and accepting audio.
+            # Ready signal on stderr so the StatsTracker readout (also stderr)
+            # doesn't clobber it, and so it's unambiguous that the mic stream is
+            # open and accepting audio.
             _dev_idx = sd.default.device[0]
             _dev = sd.query_devices(_dev_idx)
-            print(f"[mic-diag] default input device: {_dev['name']} "
-                  f"(host API: {sd.query_hostapis(_dev['hostapi'])['name']}, "
-                  f"{_dev['default_samplerate']:.0f}Hz)", file=sys.stderr, flush=True)
-            print("\n✓ Ready — speak now.\n", file=sys.stderr, flush=True)
-            print(f"Listening ({args.language} -> {args.target_language}). Ctrl-C to stop.",
-                  flush=True)
+            LINES.row(f"[mic-diag] default input device: {_dev['name']} "
+                      f"(host API: {sd.query_hostapis(_dev['hostapi'])['name']}, "
+                      f"{_dev['default_samplerate']:.0f}Hz)", stream=sys.stderr)
+            LINES.row("✓ Ready — speak now.", stream=sys.stderr)
+            LINES.row(f"Listening ({args.language} -> {args.target_language}). "
+                      "Ctrl-C to stop.")
             hb_task = asyncio.ensure_future(_heartbeat())
             if stop_event is not None:
-                # Bridge the threading stop_event (set by the signal handler on the
-                # main thread) to the asyncio stop event (awaited here) so Ctrl-C
-                # actually wakes this coro.
-                await asyncio.to_thread(stop_event.wait)
+                # Bridge the threading stop_event (set by the signal handler on
+                # the main thread) so Ctrl-C wakes this coro. Polling, not a
+                # to_thread waiter: see ``_await_thread_stop``.
+                await _await_thread_stop(stop_event)
                 stop.set()
+                interrupted = True
             else:
                 try:
                     await stop.wait()
                 except KeyboardInterrupt:
                     stop.set()
+                    interrupted = True
             hb_task.cancel()
-        await h.drain(3.0)
+        # An interrupted session gets a brief flush, not the 3s drain a mic
+        # session that ended on its own earns: Ctrl-C means the operator wants
+        # out (the measured exit was ~4s: the waiter plus this drain).
+        await h.drain(0.2 if interrupted else 3.0)
         await h.finish(timeout=60)
         key_reader_stop.set()
 
 
-def _run_source(args, caption_display, on_state, stop_event):
+def _run_source(args, caption_display, stop_event):
     """The coro for the selected --source."""
     if args.source == "file":
-        return run_file(args, caption_display, on_state, stop_event)
-    return run_mic(args, caption_display, on_state, stop_event)
+        return run_file(args, caption_display, stop_event)
+    return run_mic(args, caption_display, stop_event)
 
 
 def _print_banner(args, src_config, tgt_config) -> None:
@@ -649,40 +881,70 @@ def main() -> None:
 
     _print_banner(args, src_config, tgt_config)
 
-    # The terminal print path runs in both modes (--overlay adds the window), and
-    # --mem's status line is the same StatsTracker in both: the window has no
+    # --mem's readout is the same StatsTracker in both modes: the window has no
     # status line of its own, and the caption event stream carries no
-    # per-utterance start time for the view to measure latency from.
+    # per-utterance start time for a view to measure latency from.
     stats = None
     if show_stats:
         stats = StatsTracker()
         stats.start()
-    printer = TerminalSink(stats=stats, opencc_conv=opencc_conv, target_opencc=target_opencc)
 
     try:
         if not args.overlay:
-            # Terminal-only: the print sink is the only display consumer, and the
-            # event tap stays unallocated (no display model in this mode).
+            # Terminal-only: the terminal is a view over the caption display model,
+            # fed by the same caption event stream the window consumes. Building
+            # the model is what makes the tap exist (``caption_display=None``
+            # allocates no consumer, so no event would reach this view).
             stop_event = threading.Event()
-            _prev = signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+
+            def on_sigint(*_args):
+                """Ctrl-C: stop the session, and say so; a second one leaves now.
+
+                The first interrupt has to be visible — the shutdown drains the
+                pipeline, and the operator needs to see the signal landed. A
+                second one means that shutdown is wedged, so it raises
+                ``KeyboardInterrupt`` instead of waiting again.
+                """
+                if stop_event.is_set():
+                    raise KeyboardInterrupt
+                LINES.row("stopping…", stream=sys.stderr)
+                stop_event.set()
+
+            view = TerminalView(stats=stats, opencc_conv=opencc_conv,
+                                target_opencc=target_opencc,
+                                hold_sec=args.overlay_hold)
+            _prev = signal.signal(signal.SIGINT, on_sigint)
+            view.start()
             try:
-                asyncio.run(_run_source(args, None, printer, stop_event))
+                asyncio.run(_run_source(args, view, stop_event))
+            except KeyboardInterrupt:
+                # Second Ctrl-C: leave rather than wait for the drain again.
+                if stats is not None:
+                    stats.erase_line()
+                os._exit(130)
             finally:
                 signal.signal(signal.SIGINT, _prev)
+                view.stop()
             return
 
         # Overlay: the NSWindow run loop must own the main thread, so the pipeline
         # asyncio loop runs in a worker thread and the caption event stream feeds
-        # the window through OverlaySink.
+        # the window through OverlaySink. The terminal is a second consumer of the
+        # same stream (its own model, its own frame clock), so the driver fans the
+        # tap out to both: ``AudioProcessor``'s tap carries one display sink.
         from whisperlivekit.overlay import OverlayRenderer
         renderer = OverlayRenderer(overlay_mode=args.overlay_mode,
                                    hold_sec=args.overlay_hold)
-        caption_display = OverlaySink(renderer, opencc_conv=opencc_conv,
-                                      target_opencc=target_opencc)
+        terminal_view = TerminalView(stats=stats, opencc_conv=opencc_conv,
+                                     target_opencc=target_opencc,
+                                     hold_sec=args.overlay_hold)
+        caption_display = _EventFanOut(
+            OverlaySink(renderer, opencc_conv=opencc_conv, target_opencc=target_opencc),
+            terminal_view)
         stop_event = threading.Event()     # Ctrl-C: stop the session
         session_done = threading.Event()   # the session ended on its own (file EOF)
         exit_event = threading.Event()     # what the AppKit pump loop waits on
-        coro = _run_source(args, caption_display, printer, stop_event)
+        coro = _run_source(args, caption_display, stop_event)
         worker_error: list = []
 
         def worker():
@@ -702,21 +964,26 @@ def main() -> None:
             exit_event.set()
 
         with renderer:  # creates the NSWindow on the main thread
-            t = threading.Thread(target=worker, daemon=True, name="wlk-asr")
-            t.start()
-            threading.Thread(target=watch_session, daemon=True, name="lc-session").start()
-            _prev = signal.signal(signal.SIGINT, on_sigint)
+            terminal_view.start()
             try:
-                renderer.run_until(exit_event)  # pumps the AppKit run loop (main thread)
+                t = threading.Thread(target=worker, daemon=True, name="wlk-asr")
+                t.start()
+                threading.Thread(target=watch_session, daemon=True,
+                                 name="lc-session").start()
+                _prev = signal.signal(signal.SIGINT, on_sigint)
+                try:
+                    renderer.run_until(exit_event)  # pumps the AppKit run loop (main thread)
+                finally:
+                    signal.signal(signal.SIGINT, _prev)
+                # Give the pipeline its drain/finish time before the window closes (a
+                # file run ends here, and its last translations land during the drain);
+                # the daemon thread plus a short join is enough. If it hangs, force-exit.
+                session_done.wait(timeout=15)
+                t.join(timeout=5)
+                if t.is_alive():
+                    os._exit(0)
             finally:
-                signal.signal(signal.SIGINT, _prev)
-            # Give the pipeline its drain/finish time before the window closes (a
-            # file run ends here, and its last translations land during the drain);
-            # the daemon thread plus a short join is enough. If it hangs, force-exit.
-            session_done.wait(timeout=15)
-            t.join(timeout=5)
-            if t.is_alive():
-                os._exit(0)
+                terminal_view.stop()
         if worker_error:
             raise worker_error[0]
     finally:

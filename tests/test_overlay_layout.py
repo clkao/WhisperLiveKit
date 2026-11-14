@@ -2,11 +2,13 @@
 
 ``overlay.layout(state, history)`` is the whole projection from ``DisplayState``
 to the rows the window draws — the committed source lines, the live source row,
-the previous target line, the active target line, each as plain text plus a
-resolved style name (``DRAFT``/``COMMITTED``). ``reveal_steps`` is the one piece
-of view policy left: how much of a line appears at once. Neither may decide
-anything the model decided (which text is provisional, where a sentence ends,
-when a line scrolls up, how long it holds).
+the previous target line, the active target line, each as plain text plus the
+model's own style tag per run (``PROVISIONAL`` / ``FINAL_SAME`` / ``FINAL_ADD``).
+The projection carries the state faithfully; the window applies its own filter
+(``_TONES``: three tags, two tones) where it resolves colours. ``reveal_steps``
+is the one piece of view policy left: how much of a line appears at once.
+Neither may decide anything the model decided (which text is provisional, where a
+sentence ends, when a line scrolls up, how long it holds).
 
 These tests drive the recorded golden streams through the model on a stepped
 clock and read the layout — no window, no AppKit, no threads. What they are for:
@@ -44,6 +46,7 @@ from whisperlivekit.caption_display import (
 )
 from whisperlivekit.caption_events import CaptionEvent
 from whisperlivekit.overlay import (
+    _TONES,
     COMMITTED,
     DRAFT,
     Layout,
@@ -131,9 +134,14 @@ def expected_sentences(path):
     return sentences
 
 
+def _is_committed(runs) -> bool:
+    """True when a row holds no draft: every run carries a committed tag."""
+    return bool(runs) and all(run.style != PROVISIONAL for run in runs)
+
+
 def _is_draft(runs) -> bool:
     """True when a row holds nothing but a dim draft."""
-    return bool(runs) and all(run.style == DRAFT for run in runs)
+    return bool(runs) and all(run.style == PROVISIONAL for run in runs)
 
 
 def transcript(frames, flush: bool = True) -> list:
@@ -170,8 +178,7 @@ class _Record:
 
     def observe(self, frame: Layout) -> None:
         current, previous = runs_text(frame.current), runs_text(frame.prev)
-        committed = bool(frame.current) and all(
-            run.style == COMMITTED for run in frame.current)
+        committed = _is_committed(frame.current)
         if not previous:
             self._retire()
         elif previous != self._held:
@@ -217,7 +224,7 @@ def test_every_final_sentence_reaches_a_committed_target_row(golden):
     shown = set()
     for frame in frames:
         for runs in (frame.prev, frame.current):
-            if runs and all(run.style == COMMITTED for run in runs):
+            if _is_committed(runs):
                 shown.add(runs_text(runs))
     expected = expected_sentences(golden)
     assert expected, "golden should carry finalized translations"
@@ -279,13 +286,13 @@ def test_a_draft_that_commits_reaches_the_transcript_once_in_committed_style(gol
     in the transcript once, in the final's wording, and never in the draft's.
 
     Fails if the view treats the draft as a caption of its own, or if the layout
-    keeps the draft's style on the committed row (then the record's ``COMMITTED``
+    keeps the draft's tag on the committed row (then the record's committed-run
     filter sees nothing)."""
     frames = _walk(golden)
     promotions = [
         index for index in range(1, len(frames))
         if _is_draft(frames[index - 1].current) and frames[index].current
-        and all(run.style == COMMITTED for run in frames[index].current)
+        and _is_committed(frames[index].current)
     ]
     assert promotions, "golden should commit a draft on the line"
     record = transcript(frames)
@@ -358,11 +365,12 @@ def test_source_history_only_holds_rows_the_window_showed(golden):
 # ---- the layout itself ---------------------------------------------------
 
 
-def test_layout_resolves_the_models_styles_and_drops_nothing():
-    """A model span is one run, in order, with its tag resolved to the window's
-    two-name vocabulary: the draft is ``DRAFT``, the committed text and the
-    correction are both ``COMMITTED`` (the window has no green). Fails if the
-    layout re-styles a correction, drops a run, or reorders them."""
+def test_layout_carries_the_models_styles_verbatim_and_drops_nothing():
+    """A model span is one run, in order, carrying the model's own tag — the
+    projection filters nothing, not even the correction a two-tone window cannot
+    show differently from committed text. Fails if the layout re-styles a run,
+    collapses two tags into one (the filter belongs to the renderer), drops a
+    run, or reorders them."""
     state = DisplayState(
         current=[Span("Dentists ", FINAL_SAME), Span("also use lasers", PROVISIONAL),
                  Span(", reducing bleeding.", FINAL_ADD)],
@@ -373,11 +381,22 @@ def test_layout_resolves_the_models_styles_and_drops_nothing():
     assert frame == Layout(
         history=("我们今天来讨论镭射。",),
         source="牙医也使用镭射。",
-        prev=(Run("Laser technology can precisely remove tumor tissue.", COMMITTED),),
-        current=(Run("Dentists ", COMMITTED), Run("also use lasers", DRAFT),
-                 Run(", reducing bleeding.", COMMITTED)),
+        prev=(Run("Laser technology can precisely remove tumor tissue.", FINAL_SAME),),
+        current=(Run("Dentists ", FINAL_SAME), Run("also use lasers", PROVISIONAL),
+                 Run(", reducing bleeding.", FINAL_ADD)),
     )
     assert runs_text(frame.current) == "Dentists also use lasers, reducing bleeding."
+
+
+def test_the_window_palette_collapses_three_tags_onto_two_tones():
+    """The window has two tones — a draft is dim, committed text is bright — and
+    that collapse happens where it resolves colours (``_TONES``), not in
+    ``layout()``. Fails if the projection pre-filters the model's styles again:
+    the terminal renders the same ``Layout`` with three markers, so a lossy
+    projection would force the next renderer to bypass it."""
+    assert set(_TONES) == {PROVISIONAL, FINAL_SAME, FINAL_ADD}
+    assert _TONES[PROVISIONAL] == DRAFT
+    assert _TONES[FINAL_SAME] == _TONES[FINAL_ADD] == COMMITTED
 
 
 def test_layout_is_a_pure_function_of_the_model_state():
@@ -396,7 +415,7 @@ def test_layout_is_a_pure_function_of_the_model_state():
         history=("镭射。",),
         source="",
         prev=(),
-        current=(Run("Dentists also use lasers.", DRAFT),),
+        current=(Run("Dentists also use lasers.", PROVISIONAL),),
     )
 
 
@@ -425,8 +444,8 @@ def test_canonical_layout_snapshot():
         ),
         source="围健康组织。",
         prev=(Run("Today, we will discuss the applications of laser in medicine.",
-                  COMMITTED),),
-        current=(Run("Laser technology can precisely remove tumor tissue.", COMMITTED),),
+                  FINAL_SAME),),
+        current=(Run("Laser technology can precisely remove tumor tissue.", FINAL_SAME),),
     )
 
 
@@ -446,7 +465,7 @@ def test_the_active_row_takes_the_models_style_when_the_text_does_not_change():
     clock.advance(PACE)
     assert renderer.pump() is not None
     draft = renderer.layout().current
-    assert [run.style for run in draft] == [DRAFT]
+    assert [run.style for run in draft] == [PROVISIONAL]
     assert renderer._shown == draft
 
     renderer.translation("", [(None, "Dentists also use lasers.")])
@@ -454,7 +473,7 @@ def test_the_active_row_takes_the_models_style_when_the_text_does_not_change():
     assert renderer.pump() is not None
     final = renderer.layout().current
     assert runs_text(final) == runs_text(draft), "the final kept the draft's wording"
-    assert [run.style for run in final] == [COMMITTED]
+    assert [run.style for run in final] == [FINAL_SAME]
     assert renderer._shown == final, "the row still shows the draft's style"
 
 
@@ -475,15 +494,15 @@ def test_the_view_keeps_no_provisional_or_committed_flag():
 def test_a_grown_line_types_its_delta_on():
     """A line that only grew is revealed in steps, each a prefix of the model's
     line, ending at the model's line: the reader watches the sentence continue."""
-    shown = (Run("Today, we", DRAFT),)
-    target = (Run("Today, we will discuss lasers.", DRAFT),)
+    shown = (Run("Today, we", PROVISIONAL),)
+    target = (Run("Today, we will discuss lasers.", PROVISIONAL),)
     steps = reveal_steps(shown, target)
     assert len(steps) > 1
     assert steps[-1] == target
     texts = [runs_text(step) for step in steps]
     assert texts[0].startswith("Today, we ")
     assert all(target_text.startswith(text) for text, target_text in zip(texts, texts[1:]))
-    assert all(run.style == DRAFT for step in steps for run in step)
+    assert all(run.style == PROVISIONAL for step in steps for run in step)
 
 
 def test_a_line_that_is_not_a_growth_appears_at_once():
@@ -496,14 +515,15 @@ def test_a_line_that_is_not_a_growth_appears_at_once():
     ``zh_long_time_frontier``'s real mid-draft correction, which shares 49
     characters with what is on screen — the longest common prefix the goldens
     have, and still a reword rather than a growth."""
-    target = (Run("Reduce damage to surrounding healthy tissues.", COMMITTED),)
-    for shown in ((Run("Reduces damage to", DRAFT),), (), (Run("Anyway.", COMMITTED),)):
+    target = (Run("Reduce damage to surrounding healthy tissues.", FINAL_SAME),)
+    for shown in ((Run("Reduces damage to", PROVISIONAL),), (),
+                  (Run("Anyway.", FINAL_SAME),)):
         assert reveal_steps(shown, target) == (target,)
     corrected = (Run(
         "Today, we will discuss the applications of laser technology in medicine.",
-        COMMITTED),)
+        FINAL_SAME),)
     assert reveal_steps(
-        (Run("Today, we will discuss the applications of laser in medicine.", COMMITTED),),
+        (Run("Today, we will discuss the applications of laser in medicine.", FINAL_SAME),),
         corrected,
     ) == (corrected,)
 
@@ -513,10 +533,11 @@ def test_reveal_steps_carry_each_runs_own_style():
     committed text into a draft carries both styles. Fails if the reveal renders
     the line in one flat colour (the deleted ``_spans_to_attributed_simple``,
     which took a single provisional/final flag)."""
-    target = (Run("In ophthalmic surgery, ", COMMITTED), Run("lasers are used", DRAFT))
-    steps = reveal_steps((Run("In ophthalmic", COMMITTED),), target)
+    target = (Run("In ophthalmic surgery, ", FINAL_SAME), Run("lasers are used", PROVISIONAL))
+    steps = reveal_steps((Run("In ophthalmic", FINAL_SAME),), target)
     assert steps[-1] == target
-    crossed = [step for step in steps if {run.style for run in step} == {COMMITTED, DRAFT}]
+    crossed = [step for step in steps
+               if {run.style for run in step} == {FINAL_SAME, PROVISIONAL}]
     assert crossed, "no step exposed both of the model's styles"
 
 
