@@ -232,6 +232,10 @@ class WhisperLiveKitConfig:
     wyoming_uri: Optional[str] = None
     # Share of max_concurrent_sessions one peer address may hold; 0 disables.
     max_sessions_per_client: int = 0
+    # With diarization on, seconds of further speech with no diarization progress
+    # after which text past the last speaker segment is emitted unattributed
+    # (speaker -1) rather than held for coverage that never arrives; 0 disables.
+    diarization_stall_fallback_seconds: float = 30.0
 
     def __post_init__(self):
         if self.translation_backend not in TRANSLATION_BACKENDS:
@@ -256,6 +260,11 @@ class WhisperLiveKitConfig:
         self.session_idle_timeout = float(self.session_idle_timeout)
         if not math.isfinite(self.session_idle_timeout) or self.session_idle_timeout < 0:
             raise ValueError("session_idle_timeout must be finite and non-negative.")
+        self.diarization_stall_fallback_seconds = float(
+            self.diarization_stall_fallback_seconds
+        )
+        if not math.isfinite(self.diarization_stall_fallback_seconds):
+            raise ValueError("diarization_stall_fallback_seconds must be finite.")
         for name in ("max_buffered_audio", "backpressure_timeout"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0:

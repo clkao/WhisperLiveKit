@@ -767,6 +767,20 @@ def _add_diarization_cli_arguments(parser):
     )
 
 
+    parser.add_argument(
+        "--diarization-stall-fallback-seconds",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help=(
+            "With diarization on, emit text past the diarizer's last speaker "
+            "segment unattributed after SEC seconds of further speech with no "
+            "diarization progress, instead of holding it for coverage that "
+            "never arrives. 0 disables. Default: 30."
+        ),
+    )
+
+
 def _apply_diarization_cli_kwargs(parsed, kwargs):
     """Pass shared diarization CLI options into the pipeline config."""
     if parsed.diarization:
@@ -777,6 +791,10 @@ def _apply_diarization_cli_kwargs(parsed, kwargs):
         kwargs["sortformer_model_path"] = parsed.sortformer_model_path
     if parsed.sortformer_max_speakers is not None:
         kwargs["sortformer_max_speakers"] = parsed.sortformer_max_speakers
+    if getattr(parsed, "diarization_stall_fallback_seconds", None) is not None:
+        kwargs["diarization_stall_fallback_seconds"] = (
+            parsed.diarization_stall_fallback_seconds
+        )
 
 
 # ---------------------------------------------------------------------------

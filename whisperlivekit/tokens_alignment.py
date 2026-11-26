@@ -16,6 +16,12 @@ from whisperlivekit.timed_objects import (
 
 _DEFAULT_RETENTION_SECONDS: float = 300.0
 
+# A streaming diarizer can stop emitting segments while transcription continues
+# (state limit reached, backend stall). Text past its last segment is held for
+# speaker coverage; after this much new speech with no diarization progress that
+# text is emitted unattributed instead of being dropped. 0 disables the fallback.
+_DEFAULT_DIARIZATION_STALL_SECONDS: float = 30.0
+
 
 def resolve_retention_seconds(requested: Optional[float], mode: str) -> float:
     """History retention policy for a session.
@@ -72,6 +78,17 @@ class TokensAlignment:
             if retention_seconds is not None
             else _DEFAULT_RETENTION_SECONDS
         )
+
+        self._diar_stall_seconds: float = float(
+            getattr(
+                args,
+                "diarization_stall_fallback_seconds",
+                _DEFAULT_DIARIZATION_STALL_SECONDS,
+            )
+        )
+        self._diar_last_end_seen: float = 0.0
+        self._diar_progress_token_end: Optional[float] = None
+        self._diar_stalled: bool = False
 
     def update(self) -> None:
         """Drain state buffers into the running alignment context."""
@@ -359,6 +376,10 @@ class TokensAlignment:
         pending_speaker: Optional[int] = None
         buffer_parts: List[str] = []
         last_diarization_end = max(segment.end for segment in diarization_segments)
+        newest_token_end = max(
+            (token.end or token.start or 0.0) for token in self.all_tokens
+        ) if self.all_tokens else 0.0
+        stalled = self._update_diarization_stall(last_diarization_end, newest_token_end)
         search_start = 0
         previous_token_start = -math.inf
         buffering_suffix = False
@@ -400,6 +421,17 @@ class TokensAlignment:
             # original token order. Once diarization falls behind, keep every
             # later text token buffered for this refresh, even if a backend
             # emits a later token with a retrograde timestamp.
+            if stalled and token.start >= last_diarization_end:
+                # Diarization stopped advancing while speech continued: emit the
+                # text unattributed rather than hold it for coverage that will
+                # not arrive. Silently dropped text is worse than a missing
+                # speaker label.
+                if pending_speaker is not None and pending_speaker != -1:
+                    flush_pending()
+                pending_speaker = -1
+                pending_tokens.append(token)
+                continue
+
             if buffering_suffix or token.start >= last_diarization_end:
                 flush_pending()
                 buffer_parts.append(token.text)
@@ -418,6 +450,32 @@ class TokensAlignment:
 
         flush_pending()
         return segments, ''.join(buffer_parts)
+
+    def _update_diarization_stall(
+        self,
+        last_diarization_end: float,
+        newest_token_end: float,
+    ) -> bool:
+        """Report whether diarization has stopped following the transcription.
+
+        Tracks the newest token end at the moment diarization last advanced. Once
+        ``diarization_stall_fallback_seconds`` of further speech has arrived with
+        no diarization progress, the caller emits the remaining text unattributed.
+        Progress at any later refresh clears the stall.
+        """
+        if self._diar_stall_seconds <= 0:
+            return False
+        if last_diarization_end > self._diar_last_end_seen:
+            self._diar_last_end_seen = last_diarization_end
+            self._diar_progress_token_end = newest_token_end
+            self._diar_stalled = False
+            return False
+        if self._diar_progress_token_end is None:
+            self._diar_progress_token_end = newest_token_end
+            return False
+        if newest_token_end - self._diar_progress_token_end >= self._diar_stall_seconds:
+            self._diar_stalled = True
+        return self._diar_stalled
 
     def get_lines_diarization(self) -> Tuple[List[Segment], str]:
         """Build lines split at speaker turns and track unattributed text."""

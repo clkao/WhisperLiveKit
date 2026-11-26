@@ -121,6 +121,20 @@ def build_parser():
     )
 
     parser.add_argument(
+        "--diarization-stall-fallback-seconds",
+        type=float,
+        default=30.0,
+        metavar="SEC",
+        help=(
+            "With diarization on, text past the diarizer's last speaker segment "
+            "is held until coverage arrives. If a diarizer stops advancing "
+            "(state limit or backend stall), that text would be dropped; after "
+            "SEC seconds of further speech it is emitted without a speaker "
+            "label instead. 0 disables the fallback."
+        ),
+    )
+
+    parser.add_argument(
         "--no-transcription",
         action="store_true",
         help="Disable transcription to only see live diarization results.",
