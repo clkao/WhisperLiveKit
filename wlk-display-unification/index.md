@@ -13,8 +13,7 @@ started: 2026-11-22T00:11:37Z
 ## Context
 
 PR #449 goes upstream as the caption event stream: the typed `CaptionEvent`
-payload (`t`, `audio_t`, `type`, `text`, plus `committed`/`source`/`fresh` on
-translation provisionals), the stateless `EventTap` the generation loop emits
+payload (`t`, `audio_t`, `type`, `text`), the stateless `EventTap` the generation loop emits
 into (`audio_processor.py` for the ASR side — committed segment, rolling tail,
 terminal flush — and `translation_processor.py` for the MT side), an `EventLog`
 JSONL sink that exists only when `--event-log PATH` is set, and the backend
@@ -67,16 +66,15 @@ PR-B, entity `wlk-caption-display`.
 
 **AC-1 — Typed caption events are emitted at the documented points
 (transcription provisionals/finals, translation provisionals/finals), each
-carrying its text and the source it was produced against.**
+carrying its text and its audio position.**
 Verified by:
 `tests/test_caption_events.py::TestEventTap::test_one_utterance_emits_the_typed_sequence_in_order`
 drives one utterance's events through the tap into a recording sink and asserts
 the observed sequence in full — the four types in emission order, each event's
-`text`, `audio_t` and its emit-time `t`, and both translation provisionals'
-`committed`/`source`/`fresh` — so it fails if a tap emit method drops or
-reorders a call, stops forwarding text or audio position, or mis-threads the
-`committed`/`source`/`fresh` columns (confirmed red by stripping `source` from
-`translation_provisional`, which trips the payload assertion);
+`text`, `audio_t` and its emit-time `t` — so it fails if a tap emit method drops
+or reorders a call, or stops forwarding text or the audio position (observed
+red: shifting `audio_t` by +1.0 in `EventTap.transcription_provisional` trips
+the sequence assertion);
 `tests/test_asr_emission.py::test_one_utterance_emits_the_transcription_sequence`
 drives one utterance through the real `AudioProcessor.transcription_processor`
 loop with a tap on a recording sink and asserts the exact
@@ -88,9 +86,10 @@ reorders them (confirmed red twice: deleting the terminal-flush emit, and
 swapping the chunk-path final/provisional pair, each trips the sequence
 assertion);
 `tests/test_translation_emission.py::test_translation_final_emitted_for_single_and_list`
-and `::test_provisional_carries_committed_source_fresh` drive the real
+and `::test_provisional_dedupe_identical_consecutive` drive the real
 `run_translation` loop against a mock backend and fail if finals stop emitting
-for single-or-list results or a provisional loses its `committed`/`source`;
+for single-or-list results, or if an unchanged draft is re-recorded as display
+noise;
 `tests/test_translation_emission.py::test_empty_stable_translation_does_not_swallow_the_draft`
 drives a draft-capable backend whose `process()` returns `(TimedText(text=""),
 TimedText(text="bonjour"))` through the real `run_translation` loop with a tap
