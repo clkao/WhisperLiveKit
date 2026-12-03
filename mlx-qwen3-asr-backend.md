@@ -158,6 +158,17 @@ gates:
                 id: briefing:p0f67wa79kd56yh3bs0cca2e:validation:attempt-8:revision-1
                 digest: sha256:c57371751d5b6f418410502aeb5e50bcfdc8d5c1569bef2df38608b5717cda18
                 room-ref: '@review/validation/briefing-8'
+              resolution:
+                type: Resolution
+                id: resolution:spacedock:p0f67wa79kd56yh3bs0cca2e:validation:8
+                briefing: briefing:p0f67wa79kd56yh3bs0cca2e:validation:attempt-8:revision-1
+                by: person:captain
+                at: "2026-12-03T22:20:34.05088Z"
+                decision: approve
+                reason: 'Captain directive 2026-12-03 (verbatim): "1" — selects landing the maintainers b2e5eed commit on the PR branch and replying within the validated bounds.'
+              application:
+                target-stage: done
+                state: pending
 mod-block:
 ---
 
