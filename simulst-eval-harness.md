@@ -191,6 +191,17 @@ gates:
                 id: briefing:8zdhkj86eqshqypzzme2v6ss:validation:attempt-9:revision-1
                 digest: sha256:8e7ea8b8001a09e219116c6661014377cd4868d3be109adaac1a8c235e26c373
                 room-ref: '@review/validation/briefing-9'
+              resolution:
+                type: Resolution
+                id: resolution:spacedock:8zdhkj86eqshqypzzme2v6ss:validation:9
+                briefing: briefing:8zdhkj86eqshqypzzme2v6ss:validation:attempt-9:revision-1
+                by: person:captain
+                at: "2026-12-03T23:31:30.390859Z"
+                decision: approve
+                reason: 'Captain: ''ok push and post comment'' — approves closing validation and opening delivery to PR #483. The validator reproduced all three of the maintainer''s items with its own instrument at 5a2df2b and refused nothing; the two supersessions he accepted are the maintainer''s own asks (AC-1''s figure now per source-target pair, AC-4''s schema 3.3).'
+              application:
+                target-stage: done
+                state: pending
 started: 2026-08-27T19:46:38Z
 pr:
 ---
