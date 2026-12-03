@@ -816,7 +816,16 @@ The maintainer's reduction is in: the payload is `session`/`t`/`audio_t`/`type`/
   docstring (`_buffer()` wraps `_emitted_partial`, target text, never source words). Two tests
   added, each red with only its own fix removed. Delivered under the captain's authority: PR head
   `a634955` -> `d28a340`, client `4f88b48` -> `18760c4` (restacked onto the new head), reply
-  posted (issuecomment-7393226495). Same round, under the captain's "correct AC" grant, a
+  posted (issuecomment-7393226495). That reply was edited in place
+  (2026-12-03T23:33:21Z) after a check against the workflow's two upstream-text rules: it
+  narrated control flow and private helpers (`new_translation is not None`, `_buffer()`,
+  `_emitted_partial`) and one '89 passed' line sat after the remains paragraph, and its
+  first version claimed a test pinned the empty `TimedText` placeholder when none does. The
+  replacement states behaviour and the number only, carries the reproduction, and passed the
+  skill's self-check (longest sentence 25 words, zero banned modals, semicolons, contractions
+  and Latin abbreviations) with that output shown to the captain before the edit. No merge of
+  `main` was needed: `merge-tree --write-tree origin/main d28a340` exits 0, so the captain's
+  call was to leave the head as pushed. Same round, under the captain's "correct AC" grant, a
   state-only correction removed the last stale payload references from the acceptance criteria:
   AC-1's bold statement now reads "its text and its audio position", the typed-sequence clause
   drops the three columns and cites a red the FO ran (shifting `audio_t` by +1.0 in
