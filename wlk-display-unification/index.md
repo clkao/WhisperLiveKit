@@ -801,3 +801,28 @@ The maintainer's reduction is in: the payload is `session`/`t`/`audio_t`/`type`/
 
 - Code: commit `d28a340` on `wlk/caption-display-rebased` (3 files). Not pushed, PR #449 untouched.
 - Residual: `state.new_translation` still receives the empty `TimedText` in this shape (pre-existing; the maintained state contract test pins it) — the recorder discrepancy is closed, the state-side placeholder is not part of this round. AC-1's older clause still cites `::test_provisional_carries_committed_source_fresh` and `committed`/`source`/`fresh`, stale since cycle 4's payload reduction; left as-is because the authorization covered only extending the clause, so the FO may want to route that.
+
+- Cycle 13 (2026-12-03 maintainer finding, issuecomment-7388511509): he confirmed the replay fix
+  (16 events, five keys, the client read the log through EOF) and reported a live-vs-recording
+  disagreement: a backend returning an empty stable `TimedText` beside a non-empty buffer shows
+  that translation live and records nothing ("the state received "bonjour" and the recorder
+  received zero events"). He named the cause (`if new_translation is not None` consumes the
+  update before the provisional branch) and a second path (the AlignAtt client exposes a
+  target-language partial in `_buffer()` with no `provides_drafts`). FO reproduced it at
+  `a634955` before any fix: `new_translation_buffer` got `bonjour`, the recorder got `[]`.
+  Fix `d28a340`: the emission branch keys off a final that carries text (`emitted_final`), so an
+  empty final no longer consumes the buffer, and a non-empty final still suppresses the draft in
+  its batch; `AlignAttTranslationClient` declares `provides_drafts = True` with the reason in its
+  docstring (`_buffer()` wraps `_emitted_partial`, target text, never source words). Two tests
+  added, each red with only its own fix removed. Delivered under the captain's authority: PR head
+  `a634955` -> `d28a340`, client `4f88b48` -> `18760c4` (restacked onto the new head), reply
+  posted (issuecomment-7393226495). Same round, under the captain's "correct AC" grant, a
+  state-only correction removed the last stale payload references from the acceptance criteria:
+  AC-1's bold statement now reads "its text and its audio position", the typed-sequence clause
+  drops the three columns and cites a red the FO ran (shifting `audio_t` by +1.0 in
+  `EventTap.transcription_provisional` fails the test), and the deleted
+  `::test_provisional_carries_committed_source_fresh` citation is replaced by
+  `::test_provisional_dedupe_identical_consecutive`; the `## Context` payload list is four
+  fields. Still open and named in the reply: `state.new_translation` still receives the empty
+  placeholder `TimedText` (pre-existing, pinned by the state contract test). Still open and kept
+  out of the reply: AC-5's `origin/main` baseline was not run.
