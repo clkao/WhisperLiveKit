@@ -48,8 +48,18 @@ AlignAtt CUDA sidecar.
 
 ## File Naming
 
-Each task lives as a flat markdown file `{slug}.md`. Slugs are lowercase,
-hyphens, no spaces.
+Each task lives as a folder `{slug}/` (lowercase, hyphens, no spaces)
+containing everything for that task:
+
+- `{slug}/index.md` — the entity file (frontmatter + stage reports)
+  Folder-form entities MUST be named `index.md`: `spacedock new --folder {slug}`
+  writes that path, and the tool discovers only `{slug}/index.md` (folder form)
+  or `{slug}.md` (flat form). A `{slug}/{slug}.md` file is silently invisible to
+  `spacedock status` — that misnaming hid 25 of this workflow's entities until
+  2026-11-08.
+- `{slug}/pr.md`, `{slug}/issue.md` — PR / issue drafts when they exist
+- other artifacts alongside (`validation_artifact.md`, ...)
+- `{slug}/review/<stage>/briefing-N/` — gate-room packages
 
 ## Schema
 
@@ -103,6 +113,9 @@ validation.
   read-only, preserve its evidence, propose materiality/ownership/disposition,
   and obtain distinct FO authorization before any candidate edit, commit, or
   reviewer rerun.
+- A round that answers a review on an upstream PR follows
+  `## Upstream PR feedback follow-up` in full, including its `### Rework finish`
+  steps, and dispatches with that finding as feedback context.
 
 ### validation
 
@@ -118,6 +131,9 @@ concrete fixes.
 - **Gate content:** Show non-empty Stage Report results, checks run, evidence
   for each acceptance criterion, reviewer findings, and whether delivery can
   proceed.
+- **Rework finish:** Before presenting or acting on a gate that will deliver to
+  an upstream PR, read `## Upstream PR feedback follow-up` and its
+  `### Rework finish` steps. The reply text and the push are bound by them.
 
 ### done
 
@@ -162,12 +178,87 @@ and rerun. Changed evidence re-enters the checkpoint.
 
 Materiality and task ownership are independent.
 
+## Upstream PR feedback follow-up
+
+An open PR keeps producing findings. A maintainer review on the PR enters
+`## Review-finding disposition` like any other finding, and the work re-enters
+`implementation` as a new cycle. No gate opens for it.
+
+Each follow-up round does these steps:
+
+1. Reproduce the reported case at the commit the reviewer named, before any
+   fix. Quote their strings beside your hypothesis. A fix claim without the
+   reproduction is not evidence.
+2. Name what the round fixes and what it leaves broken, separately. The round is
+   what the maintainer asked for, so the two lists are about their items: which
+   are closed, and which are still open. A defect we find ourselves can join the
+   round when it bears on the same change, and the reply marks it as ours rather
+   than theirs. A defect that concatenates a stale fragment with its replacement
+   is not a recognition error, and the score does not improve when only the first
+   one is fixed. Say which one you fixed.
+3. Measure at the head you will push. Carry no number forward across a commit
+   that changes what the number depends on.
+4. Reply with the result first, the new mechanism as short bullets, then what
+   remains unfixed. The pushed commit appears once, as the PR head. Every other
+   reference reads `before this change`.
+5. Keep the round's own instrument caveats out of the reply. Sequential arms,
+   unmeasured languages, and a CI run that has not happened are internal debts:
+   measure them, or leave them out. A change that rides in the push is named in
+   the reply, including a default-off flag.
+
+Check each noun in the reply against the artefact before you write it. A counter
+named `n_tokens` counts backend flushes, not caption lines, and `n_lines` stays
+1 per clip in every arm. A label copied out of a stage report into a maintainer
+reply states a fact nobody checked.
+
+Push and comment only with the captain's explicit authority for that push. The
+PR head branch lives in the fork remote; `origin` in the worktree is the
+upstream repository, and you do not push to it. Set the `pr` field to `#N` on
+the first push so the `pr-merge` startup and idle hooks can track the merge;
+without it `merge guard` cannot finalize, and a guard run without it terminalizes
+the task on a PR that is still open. Push the exact candidate commit to the PR
+head branch, then re-run `merge guard`. It stays blocked with `mod-block`
+intact until the maintainer merges.
+
+### Rework finish
+
+When a rework round reaches delivery, read this whole section again before you
+write the reply or push: steps 1 to 5, the noun check, and the rules below.
+
+1. Merge the current upstream `main` into the PR branch and confirm the result
+   is mergeable before claiming delivery. Do not rebase a branch the maintainer
+   has already reviewed.
+2. Resolve a `uv.lock` conflict by regenerating it: `UV_NO_CONFIG=1 uv lock`,
+   then `uv lock --check`. Never edit the lock by hand and never let a conflict
+   marker reach the commit. `uv lock` needs free disk; it fails with
+   `No space left on device` rather than a resolution error.
+3. Force-push is the expected delivery when the round rewrote history, and only
+   with the captain's word. Use `--force-with-lease`, never a bare `--force`.
+4. Transcribe any recording you pick as a measurement proxy before you build a
+   brief on it. A file name and a file size are not evidence that it contains
+   speech.
+
 ## Workflow-specific rules
 
+- **Every task carries user-visible value.** A task earns a backlog slot only when
+  its outcome changes something a person sees or uses: caption text, caption timing,
+  speaker labels, an operator readout, a client. A measurement, a metric definition,
+  or a disposition about internal files is not a task — it is how a value task proves
+  its claim. Put it in that task's acceptance criteria or in a finding, not in the
+  backlog. When a proposal's only output is a number or an internal decision, name the
+  value task it serves and file it there, or archive it.
 - **Repo-mutation worktree layer.** `implementation` and `validation` run in a
   worktree against the codebase, and `validation` is `fresh` so an independent
   agent checks the AC. PR state lives on the `pr` field, managed by the
   `pr-merge` mod — there is no `pr_open` or `awaiting_merge` stage.
+- **Never write a `- FAILED:` item in a stage report.** The status guard treats
+  every `- FAILED:` line as an unresolved item, so the entity can never leave
+  that stage, whatever the text or the rationale line says
+  (`internal/status/entered_stage.go:110`, categorical:
+  `case item.status == "FAILED"`). When nothing failed, say so as a `- DONE:`
+  item or as prose; never as a `- FAILED:` item. A run that was attempted and
+  genuinely failed is not resolvable in-place either: fix it, or carry it into
+  a finding, before the stage advances.
 - **No prose-grep over instruction files.** A string match over an instruction
   file the model reads never proves a behavioral claim; the matched text was
   written by the same implementer the check polices.
