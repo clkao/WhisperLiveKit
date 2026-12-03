@@ -240,6 +240,20 @@ write the reply or push: steps 1 to 5, the noun check, and the rules below.
 
 ## Workflow-specific rules
 
+- **Upstream text is written in Simplified Technical English.** PR bodies, PR replies and
+  issue comments go through the `simple-english` skill (ASD-STE100): one fact per
+  sentence, 25 words per sentence at most, active voice, simple tenses, no semicolons, no
+  banned modals (should, would, may, might, could), and one word for one meaning. Run the
+  skill's self-check on the draft bytes before presenting them — the three longest
+  sentences, then a scan for those modals, semicolons, contractions and `e.g.`/`i.e.`/`etc.`
+  — and show its output beside the draft. The captain's push authority reads the bytes, so
+  that self-check is what makes the read cheap; the standard is not satisfied by this rule
+  existing here.
+- **Upstream text states the result, not the diff.** A reply, PR body or issue comment gives
+  the behaviour change and the number that moved. It does not narrate the code: a fact a
+  reader sees by opening the changed file does not earn a sentence. Keep private helpers,
+  function names, count layout and control flow out unless the reviewer cannot judge the
+  change without them.
 - **Every task carries user-visible value.** A task earns a backlog slot only when
   its outcome changes something a person sees or uses: caption text, caption timing,
   speaker labels, an operator readout, a client. A measurement, a metric definition,
