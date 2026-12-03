@@ -90,7 +90,23 @@ assertion);
 `tests/test_translation_emission.py::test_translation_final_emitted_for_single_and_list`
 and `::test_provisional_carries_committed_source_fresh` drive the real
 `run_translation` loop against a mock backend and fail if finals stop emitting
-for single-or-list results or a provisional loses its `committed`/`source`.
+for single-or-list results or a provisional loses its `committed`/`source`;
+`tests/test_translation_emission.py::test_empty_stable_translation_does_not_swallow_the_draft`
+drives a draft-capable backend whose `process()` returns `(TimedText(text=""),
+TimedText(text="bonjour"))` through the real `run_translation` loop with a tap
+and asserts the recorder receives exactly one `translation_provisional` whose
+text is `bonjour` — the same text `state.new_translation_buffer` carries — so it
+fails if the emission branch keys off `new_translation is not None` instead of a
+final that carries text (observed red at `a634955`: the buffer held `bonjour`
+and the recorder got `[]`);
+`::test_provisional_from_the_alignatt_client_reaches_the_recorder` drives the
+real `AlignAttTranslationClient` over the fake sidecar, so the recorded draft is
+that client's own target-language buffer (`_emitted_partial`, `HELLO`) rather
+than a mock asserting what such a buffer is, and asserts
+`[('translation_provisional', 'HELLO'), ('translation_final', 'HELLO [F]')]`
+plus the class-level `provides_drafts is True` — so it fails if that backend
+stops declaring the capability (observed red with the declaration removed: the
+recorder saw only `[('translation_final', 'HELLO [F]')]`).
 
 **AC-2 — `--event-log` appends one JSONL line per event as it is emitted, with
 no in-memory accumulation and no write-on-cleanup.**
@@ -118,7 +134,13 @@ emission condition (observed red: the un-translated buffer emitted as
 `MlxLlmTranslation` with no model load and asserts `provides_drafts is False`
 plus no provisional from an empty base-path batch — it fails if the base segment
 translator claims draft capability (observed red: `assert True is False` on
-`base.provides_drafts`) and if a `progress()` accessor returns.
+`base.provides_drafts`) and if a `progress()` accessor returns;
+`::test_provisional_from_the_alignatt_client_reaches_the_recorder` pins the
+declaration on the third backend shape: the AlignAtt client's buffer is
+target-language text (`_emitted_partial`) and it declares
+`provides_drafts = True` for that reason, so its partial reaches the recorder —
+it fails if the declaration is dropped (observed red: the recorder got only the
+final) or if the buffer stops reaching the recorder at all.
 
 **AC-5 — No new suite failures versus `origin/main` at the same commit.**
 Verified by: full-suite counts on the branch compared against a detached
@@ -755,3 +777,28 @@ The maintainer's reduction is in: the payload is `session`/`t`/`audio_t`/`type`/
   `origin/main` at the merge-base was not run (branch-only run: 3 failed / 381 passed / 12
   skipped / 43 errors, all environmental), and `_mt_call_count` in both MLX backends is
   write-only — it was already write-only at the merge-base, so this PR does not create it.
+
+## Stage Report: implementation (cycle 13 — the empty-final swallow + the AlignAtt declaration)
+
+- DONE: A backend that returns an empty stable translation plus a non-empty translated buffer records a provisional, and the existing same-batch final-suppresses-provisional rule still holds
+  `translation_processor.py`: the `elif` became `if not emitted_final and ...`, where `emitted_final` is set only when a final carrying text actually emits. A non-empty final still suppresses the draft in its batch, so `test_final_suppresses_provisional_in_same_batch` is unchanged and green; the FO's shape now records `('translation_provisional', 'bonjour')` (`/tmp/repro_wlk_provisional.py` re-run at the finished head: buffer `bonjour`, recorder `[('translation_provisional', 'bonjour')]`). `test_state_still_updated` and the untranslated-source cases are untouched.
+- DONE: AlignAtt's target-language partial reaches the recorder: its client declares the draft capability, and a test drives that shape instead of assuming it
+  `translation_alignatt.py`: `AlignAttTranslationClient.provides_drafts = True` as a class attribute (same idiom as `MlxLlmTranslation`/`...Simul`), with the reason in the class docstring — `_buffer()` wraps `_emitted_partial`, the accepted target prefix the sidecar committed to, never the source words. The test builds the real client over the existing `FakeSidecar` from `tests/test_translation_alignatt.py` and records `[('translation_provisional','HELLO'), ('translation_final','HELLO [F]')]`, i.e. the client's own buffer text, plus the class-level declaration.
+- DONE: Each of the two backend shapes has an emission test, and each test goes red without its fix
+  Attribution run per fix: with the processor gate reverted and the AlignAtt flag in place, only `test_empty_stable_translation_does_not_swallow_the_draft` fails (`1 failed, 1 passed`); with the flag reverted and the gate in place, only `test_provisional_from_the_alignatt_client_reaches_the_recorder` fails (`1 failed, 1 passed`). Both were also red together at `a634955` before either fix. Source files restored byte-for-byte (`shasum -a 256 -c` OK) after each mutation.
+- DONE: AC-1 and AC-4 in this body name the new tests and what makes each fail
+  AC-1's "Verified by:" gained the empty-final clause (with the observed red at `a634955`), AC-4's gained the AlignAtt declaration clause. Two write hunks (`@@ -92`, `@@ -120`); the bold AC statements, frontmatter, Work, Notes and every prior Stage Report are byte-identical. The five-key line shape, the reference loader and the client branch were not touched.
+
+### Proof (exactly as run, from the worktree root)
+
+- Red before the fix (`PYTHONPATH=. .venv/bin/python -m pytest -q tests/test_translation_emission.py -p no:randomly`):
+  `2 failed, 9 passed` — `assert [] == [('translation_provisional', 'bonjour')]` and `AssertionError: [('translation_final', 'HELLO [F]')] ... Right contains one more item`.
+- Green after: same command → `11 passed`. Targeted selection
+  `tests/test_translation_emission.py tests/test_translation_alignatt.py tests/test_caption_events.py tests/test_asr_emission.py tests/test_translation_mlx.py tests/test_backends.py` → **89 passed, 1 skipped** (87 before; `test_translation_emission.py` 9 → 11 tests). Adding `tests/test_retention.py tests/test_session_context.py` → 103 passed, 1 skipped.
+- `ruff check whisperlivekit/ tests/` → `All checks passed!`
+- Full suite: not run — same environmental reason as cycles 8/12 (the `test_asr_coalescing_pipeline`/`test_pipeline` setup errors are this sandbox's inability to download test samples; canary/deepgram need models/packages). Treat the targeted selection as binding.
+
+### Branch state
+
+- Code: commit `d28a340` on `wlk/caption-display-rebased` (3 files). Not pushed, PR #449 untouched.
+- Residual: `state.new_translation` still receives the empty `TimedText` in this shape (pre-existing; the maintained state contract test pins it) — the recorder discrepancy is closed, the state-side placeholder is not part of this round. AC-1's older clause still cites `::test_provisional_carries_committed_source_fresh` and `committed`/`source`/`fresh`, stale since cycle 4's payload reduction; left as-is because the authorization covered only extending the clause, so the FO may want to route that.
