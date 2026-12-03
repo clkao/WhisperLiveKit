@@ -948,6 +948,41 @@ corrected implementation, with the sample size stated and no quality claim attac
 the corrected implementation, because their chrF values change. Tier 2 — XCOMET and LongYAAL on the IWSLT
 devset — remains our own work and is **not** part of the #477 PR.
 
+#### Cycle 11 — the maintainer's PR review round: per-pair chrF, revised-line timing, zero vs unscored (2026-12-03)
+
+QuentinFuxa reviewed open PR #483 after the validation gate had approved `93782d6` and named three
+defects, plus the work he wants folded in: finish #477 here by bringing across the per-language
+aggregation and same-language exclusion from @Goldloli's #482 with attribution.
+
+1. **Per-pair corpus chrF.** With an en→fr row at 100 and a de→fr row at 0 the report returned one
+   corpus chrF of 49.46. That is a true corpus score of a corpus nobody ran. Readers get one figure
+   per source→target pair; the per-row value stays. A row whose source language equals the target
+   language stays unscored, never scored against its own reference — under a Chinese target the FLEURS
+   join hands all 30 Chinese source rows their own text.
+2. **Latency points at the text the row shows.** The final timestamp was the first moment a line had
+   *any* translation, so a revised line reported the time of text the reader no longer sees. The final
+   timestamp is the moment the line's final text appeared. A backend that can draft but published no
+   draft reports a null provisional lead. The maintainer named the two snapshot cases: a revised line,
+   and a committed-only sample.
+3. **Zero is not unscored.** A run with a reference whose final output is empty contributes zero to its
+   pair's score, so a dropped translation stays visible; a missing reference stays unscored.
+
+**Authorization.** The finding entered `## Review-finding disposition` with materiality and task
+ownership already supported by his own words; the FO's distinct `fix` disposition covered all three
+items and the #482 attribution, in one round. Self-found defects were limited to those bearing on the
+same change and had to be marked ours: the round clamped a negative lead — a draft published *after*
+the settled text gave the reader no lead — and said so in the reply material.
+
+**Re-entry, not a gate.** The work re-enters implementation as a new cycle, so the pending terminal
+approval was superseded with `merge guard --rework` (not a failed delivery, and not retryable trouble)
+rather than left standing over a candidate that is about to change. The successor validation attempt
+takes a fresh approval, and `pr` returns to `#483` on the round's push per the README's first-push rule.
+
+**Delivery conditions.** Reproduce each case at `93782d6` before any edit; schema 3.2 → 3.3 with the
+old→new stated in `benchmarks/README.md`; `benchmarks/corpora/fleurs-90.json` byte-identical; the two
+checked-in demonstration reports kept consistent with what the code now writes; push and PR reply only
+on the captain's explicit authority.
+
 ## Stage Report: implementation (cycle 5)
 
 - DONE: The tier-1 acceptance criteria in the entity body are transcribed from the Cycle 5 entry word for word, and the withdrawn mean-chrF note is replaced, so the code is judged against the maintainer's requirements rather than the superseded ones.
@@ -1157,6 +1192,13 @@ The help string now names what the code does with the value, and the claim is pr
 
 The dispatch named this report "cycle 9", but `implementation (cycle 9)` and `(cycle 10)` headings already exist above (the routing-bound and `--config`-help rounds), so this round takes the next free number. Worktree `93782d6` → `5a2df2b` on `wlk/simulst-eval-harness`, no rebase, no push.
 
+- DONE: The maintainer's en→fr 100 / de→fr 0 case is reproduced at PR head 93782d6 before any edit, and the report then gives one corpus chrF per (source language, target language) pair using #482's summed-count method with its attribution, leaving a same-language row unscored rather than scored against its own reference.
+  `benchmark/metrics.py`: `BenchmarkReport.corpus_chrf` → `corpus_chrf_by_pair`, per-order `[hypothesis, reference, match]` counts summed over each pair's scored rows and scored once (`n_rows`, `n_unscored` beside it); docstring credits "@Goldloli's #482 (`corpus_chrf_by_language` there)" and `benchmarks/README.md` repeats the attribution. `same_language()` in the same module gates the join, so a `zh->zh` row keeps `translation_reference=""` and `chrf=None`. Measured: the reproduced two-row report now returns `{"en->fr": {"corpus_chrf": 100.0, "n_rows": 1, "n_unscored": 0}, "de->fr": {..., 0.0 ...}}` and `"corpus_chrf" not in summary`; a `zh` row under a `zh` target returns `{"zh->zh": {"corpus_chrf": None, "n_rows": 0, "n_unscored": 1}}`. Terminal summary prints one line per pair. Falsifiers, each restored: keying on the target alone (`key = f"{result.target_language}"`) → `5 failed, 15 passed`; removing the `same_language` gate → `1 failed, 19 passed` (`assert '你好世界' == ''`).
+- DONE: A revised line's final_translation_time_s is the moment its final text appeared, not its first translation, and a draft-capable backend that emits no draft reports a null provisional_lead_s — both pinned by the snapshot tests the maintainer named.
+  `benchmark/runner.py:observe` keeps `line_translation_text` beside `line_translation_times` and re-times a line only when its text changes, so `final = max(last change per line)`; the lead is now `final - first_provisional_time_s` (first non-empty `buffer_translation`), gated on the configured backend drafting **and** a draft having been published. New snapshot cases drive it on a fake clock: `test_a_revised_line_takes_the_time_its_final_text_appeared` (1.0 → 4.0) and `test_a_committed_only_sample_reports_no_provisional_lead` (`nllb` resolves as drafting, both endpoints 3.0, lead `None`). Falsifiers, each restored: `setdefault`-style first-time-only tracking → `1 failed, 19 passed` (`assert 1.0 == 4.0`); dropping the observed-draft gate → `1 failed, 19 passed` (`assert 0.0 is None`). Ours, not theirs: a draft published after the final text would have made the lead negative, so it is clamped to `0.0` — a draft the reader never saw before the settled text gave no lead.
+- DONE: A translation output that is empty while its reference is present contributes zero to its pair's corpus chrF, while a row with no reference stays unscored, pinned by a test.
+  The row gate is now `if result.translation_reference.strip():` — `compute_chrf(reference, "")` is `0.0` by construction, so a dropped translation enters the pair's sums; a row with no reference for the target language never gets a reference and stays `chrf=None`. Case `test_a_dropped_translation_scores_zero_and_a_missing_reference_stays_unscored`: dropped row `chrf == 0.0` with `translation_reference == "你好世界"`, same row under `target_language de` → `reference == "" / chrf is None`, and the pair's corpus over `[perfect, dropped]` has `n_rows == 2` and `< 100` instead of the 100 it reported when the dropped row vanished. Falsifier, restored: restoring the `result.translation.strip()` conjunct → `1 failed, 19 passed` (`assert None == 0.0`).
+
 ### Reproduction at PR head 93782d6, before any edit
 
 Their strings, quoted: *"With an en→fr row scoring 100 and a de→fr row scoring 0, the report returned a single corpus chrF of 49.46."* / *"the join also offers each of the 30 Chinese source rows its own reference. Those rows should stay unscored."* / *"the final timestamp still points at the earlier text. And a draft-capable backend can finish a short sample without emitting any draft."* / *"a successful translation run with a reference and an empty final output should contribute zero. A missing reference should remain unscored."*
@@ -1168,15 +1210,6 @@ Script `/tmp/repro9/repro.py` (throwaway, prints its own `whisperlivekit.__file_
 - **Revised line:** line translation `Bonjour` at 1.0 s revised to `Bonjour le monde` at 4.0 s → `first 1.0 / final 1.0 (<- points at the superseded text)`.
 - **Committed-only:** drafting backend (`nllb`), empty buffer in both snapshots → `first 3.0 / final 3.0 / provisional_lead_s 0.0` (non-null).
 - **Dropped translation:** reference present, `translation=""` → `chrf=None`; a perfect row beside it scored `100.00`, so the dropped row cost the pair nothing (`55.56` if it contributed zero).
-
-### Checklist
-
-- DONE: The maintainer's en→fr 100 / de→fr 0 case is reproduced at PR head 93782d6 before any edit, and the report then gives one corpus chrF per (source language, target language) pair using #482's summed-count method with its attribution, leaving a same-language row unscored rather than scored against its own reference.
-  `benchmark/metrics.py`: `BenchmarkReport.corpus_chrf` → `corpus_chrf_by_pair`, per-order `[hypothesis, reference, match]` counts summed over each pair's scored rows and scored once (`n_rows`, `n_unscored` beside it); docstring credits "@Goldloli's #482 (`corpus_chrf_by_language` there)" and `benchmarks/README.md` repeats the attribution. `same_language()` in the same module gates the join, so a `zh->zh` row keeps `translation_reference=""` and `chrf=None`. Measured: the reproduced two-row report now returns `{"en->fr": {"corpus_chrf": 100.0, "n_rows": 1, "n_unscored": 0}, "de->fr": {..., 0.0 ...}}` and `"corpus_chrf" not in summary`; a `zh` row under a `zh` target returns `{"zh->zh": {"corpus_chrf": None, "n_rows": 0, "n_unscored": 1}}`. Terminal summary prints one line per pair. Falsifiers, each restored: keying on the target alone (`key = f"{result.target_language}"`) → `5 failed, 15 passed`; removing the `same_language` gate → `1 failed, 19 passed` (`assert '你好世界' == ''`).
-- DONE: A revised line's final_translation_time_s is the moment its final text appeared, not its first translation, and a draft-capable backend that emits no draft reports a null provisional_lead_s — both pinned by the snapshot tests the maintainer named.
-  `benchmark/runner.py:observe` keeps `line_translation_text` beside `line_translation_times` and re-times a line only when its text changes, so `final = max(last change per line)`; the lead is now `final - first_provisional_time_s` (first non-empty `buffer_translation`), gated on the configured backend drafting **and** a draft having been published. New snapshot cases drive it on a fake clock: `test_a_revised_line_takes_the_time_its_final_text_appeared` (1.0 → 4.0) and `test_a_committed_only_sample_reports_no_provisional_lead` (`nllb` resolves as drafting, both endpoints 3.0, lead `None`). Falsifiers, each restored: `setdefault`-style first-time-only tracking → `1 failed, 19 passed` (`assert 1.0 == 4.0`); dropping the observed-draft gate → `1 failed, 19 passed` (`assert 0.0 is None`). Ours, not theirs: a draft published after the final text would have made the lead negative, so it is clamped to `0.0` — a draft the reader never saw before the settled text gave no lead.
-- DONE: A translation output that is empty while its reference is present contributes zero to its pair's corpus chrF, while a row with no reference stays unscored, pinned by a test.
-  The row gate is now `if result.translation_reference.strip():` — `compute_chrf(reference, "")` is `0.0` by construction, so a dropped translation enters the pair's sums; a row with no reference for the target language never gets a reference and stays `chrf=None`. Case `test_a_dropped_translation_scores_zero_and_a_missing_reference_stays_unscored`: dropped row `chrf == 0.0` with `translation_reference == "你好世界"`, same row under `target_language de` → `reference == "" / chrf is None`, and the pair's corpus over `[perfect, dropped]` has `n_rows == 2` and `< 100` instead of the 100 it reported when the dropped row vanished. Falsifier, restored: restoring the `result.translation.strip()` conjunct → `1 failed, 19 passed` (`assert None == 0.0`).
 
 ### Fixes and leaves broken
 
