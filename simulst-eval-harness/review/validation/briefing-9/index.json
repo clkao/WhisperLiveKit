@@ -1,0 +1,15 @@
+{
+  "type": "Briefing",
+  "version": "1",
+  "id": "briefing:8zdhkj86eqshqypzzme2v6ss:validation:attempt-9:revision-1",
+  "question": "Does the rework round close the maintainer's three PR #483 items — per-pair corpus chrF with same-language rows unscored, a revised line timed at the text it reports, and a dropped translation scoring zero where a missing reference stays unscored — with the evidence able to fail?",
+  "artifacts": [
+    {
+      "id": "artifact:8zdhkj86eqshqypzzme2v6ss:validation:attempt-9:revision-1:item-1",
+      "uri": "git-root://state/105876343da4cb10514dbedc57744575479b4110/simulst-eval-harness.md",
+      "rev": "sha256:8428c1e17a48643d73ee7cb3764ed8b2422e953ecaf08731393edc631534d138",
+      "mediaType": "text/markdown",
+      "summary": "Validation reproduced all five behaviours with its own instrument at 5a2df2b, rebuilt both checked-in reports from their recorded rows, and falsified nine mechanisms; Recommend PASSED with one polish gap."
+    }
+  ]
+}

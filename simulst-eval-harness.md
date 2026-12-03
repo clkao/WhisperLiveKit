@@ -186,6 +186,11 @@ gates:
               application:
                 target-stage: done
                 state: superseded
+            - id: gate-attempt:8zdhkj86eqshqypzzme2v6ss-validation-9
+              briefing:
+                id: briefing:8zdhkj86eqshqypzzme2v6ss:validation:attempt-9:revision-1
+                digest: sha256:8e7ea8b8001a09e219116c6661014377cd4868d3be109adaac1a8c235e26c373
+                room-ref: '@review/validation/briefing-9'
 started: 2026-08-27T19:46:38Z
 pr:
 ---
