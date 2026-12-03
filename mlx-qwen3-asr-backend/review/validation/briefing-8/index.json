@@ -1,0 +1,15 @@
+{
+  "type": "Briefing",
+  "version": "1",
+  "id": "briefing:p0f67wa79kd56yh3bs0cca2e:validation:attempt-8:revision-1",
+  "question": "Do we push the maintainer's own b2e5eed commit as the new PR head and reply within the validated bounds?",
+  "artifacts": [
+    {
+      "id": "artifact:p0f67wa79kd56yh3bs0cca2e:validation:attempt-8:revision-1:item-1",
+      "uri": "git-root://state/555203817e7ccab8a95bcd4e8abed6a9da9f98d2/mlx-qwen3-asr-backend.md",
+      "rev": "sha256:074f32539c9e8db9e9f339e948122b8404dc8ce904619b9d73499ae0db31e43b",
+      "mediaType": "text/markdown",
+      "summary": "Validation PASSED on b2e5eed, his 21-line commit fast-forwarded off 12b2964 and byte-identical to the fetched object. Falsification reproduced in both directions, including the final-commit assert his own test cannot reach. 67 passed and 1 skipped on both the 0.3.5 and pinned 0.4.4 legs; his 62 plus 6 skips is the same 68 selections partitioned by the five optional-MLX tests. The fix is wider than a repetition fix (an exhaustive 1.86M-pair sweep shows it also restores a CJK unit the old rule absorbed and a glued Latin-to-CJK separator, and never withholds, invents or garbles) and narrower than complete: it is case-sensitive, so a case-only re-decode at the seam still drops the repeat, and the mid-utterance insertion re-send is untouched. The single-space get_buffer side effect is real as a rule but unreachable from both installed library versions. French unmoved by argument, not re-measured."
+    }
+  ]
+}

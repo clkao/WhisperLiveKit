@@ -152,7 +152,12 @@ gates:
                 reason: 'Captain directive 2026-11-21 (verbatim): "Approved." Approves validation attempt-7 on b057eea: deliver the rebuilt branch (91d2b01 + unit-aligned delta + model fix) to PR #425 and reply to the maintainer within the validated bounds.'
               application:
                 target-stage: done
-                state: pending
+                state: superseded
+            - id: gate-attempt:p0f67wa79kd56yh3bs0cca2e-validation-8
+              briefing:
+                id: briefing:p0f67wa79kd56yh3bs0cca2e:validation:attempt-8:revision-1
+                digest: sha256:c57371751d5b6f418410502aeb5e50bcfdc8d5c1569bef2df38608b5717cda18
+                room-ref: '@review/validation/briefing-8'
 mod-block:
 ---
 
