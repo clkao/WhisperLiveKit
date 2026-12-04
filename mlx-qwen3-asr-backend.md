@@ -174,6 +174,17 @@ gates:
                 id: briefing:p0f67wa79kd56yh3bs0cca2e:validation:attempt-9:revision-1
                 digest: sha256:ad507ccc2291e3e2004ec8e4dde41124d651e86092038cbcc94b4b5f12136b3b
                 room-ref: '@review/validation/briefing-9'
+              resolution:
+                type: Resolution
+                id: resolution:spacedock:p0f67wa79kd56yh3bs0cca2e:validation:9
+                briefing: briefing:p0f67wa79kd56yh3bs0cca2e:validation:attempt-9:revision-1
+                by: person:captain
+                at: "2026-12-04T20:20:27.136065Z"
+                decision: approve
+                reason: 'Captain directive 2026-12-04 (verbatim): "approve push and comment". Approves validation attempt-9 on e135b96: deliver the two cases the maintainer required before merging and reply within the validated bounds.'
+              application:
+                target-stage: done
+                state: pending
 mod-block:
 ---
 
