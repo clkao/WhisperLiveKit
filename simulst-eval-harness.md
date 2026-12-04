@@ -207,6 +207,17 @@ gates:
                 id: briefing:8zdhkj86eqshqypzzme2v6ss:validation:attempt-10:revision-1
                 digest: sha256:82811459f230c1f2e2f84d1acb5b67581db11118536394b6107061d04ff484c9
                 room-ref: '@review/validation/briefing-10'
+              resolution:
+                type: Resolution
+                id: resolution:spacedock:8zdhkj86eqshqypzzme2v6ss:validation:10
+                briefing: briefing:8zdhkj86eqshqypzzme2v6ss:validation:attempt-10:revision-1
+                by: person:captain
+                at: "2026-12-04T18:09:57.09759Z"
+                decision: approve
+                reason: 'Captain: ''push and comment'' — approves the validation verdict at briefing-10 and opens delivery to PR #483. The validator reproduced both of the maintainer''s probes with its own instrument at 7f5aef0 and against a70e4ab; the deferred proper-noun boundary and the lost falsifier on the backend conjunct ride as recorded findings, not blockers.'
+              application:
+                target-stage: done
+                state: pending
 started: 2026-08-27T19:46:38Z
 pr:
 ---
