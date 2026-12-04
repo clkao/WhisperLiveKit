@@ -139,7 +139,14 @@ declaration on the third backend shape: the AlignAtt client's buffer is
 target-language text (`_emitted_partial`) and it declares
 `provides_drafts = True` for that reason, so its partial reaches the recorder —
 it fails if the declaration is dropped (observed red: the recorder got only the
-final) or if the buffer stops reaching the recorder at all.
+final) or if the buffer stops reaching the recorder at all;
+`::test_empty_stable_translation_does_not_swallow_the_draft` pins the fourth
+shape at the construction boundary: the pinned nllw wheel declares no
+`provides_drafts` of its own, so the factories mark the session they build and
+that session's target-language buffer then reaches the recorder — it fails if
+the marking is dropped (observed red at `d28a340`: `AssertionError: ([],
+'bonjour')`, the recorder empty while `state.new_translation_buffer` held
+`bonjour`).
 
 **AC-5 — No new suite failures versus `origin/main` at the same commit.**
 Verified by: full-suite counts on the branch compared against a detached
@@ -835,3 +842,33 @@ The maintainer's reduction is in: the payload is `session`/`t`/`audio_t`/`type`/
   fields. Still open and named in the reply: `state.new_translation` still receives the empty
   placeholder `TimedText` (pre-existing, pinned by the state contract test). Still open and kept
   out of the reply: AC-5's `origin/main` baseline was not run.
+
+## Stage Report: implementation (cycle 14 — the NLLW session's draft declaration)
+
+- DONE: A session built at the factory boundary carries draft capability, so the NLLW empty-stable-plus-bonjour shape records its draft in both the live buffer and the recorder
+  `whisperlivekit/core.py::_nllw_translation_session` builds the session and sets `provides_drafts = True`; the test drives `online_translation_factory` over a stub model and observes the recorder's `translation_provisional` carrying `bonjour` while `state.new_translation_buffer.text` is `bonjour` in the same emit (sink records the pair). Removing only that one marking line reddens it with `AssertionError: ([], 'bonjour')`.
+- DONE: The emission test exercises a factory-created session instead of a mock that sets the flag on itself
+  `_EmptyFinalWithDraft` deleted from `tests/test_translation_emission.py`; the test keeps its name and its shape (empty stable `TimedText` beside a buffered `bonjour`), but the session now comes from the factory and only the model output is stubbed (`backend.translate`, plus `finish -> (None, None)` so the end of stream does not replace the buffer under test). It also asserts the declaration on both NLLW returns of `session_translation_factory` (requested target, and the `ValueError` fallback). It fails if either factory stops marking.
+- DONE: A backend that never declares the capability keeps the existing default and still emits no provisional
+  `test_provisional_requires_provides_drafts` and `test_base_backend_contract_defaults_are_honest` stay green in the same run as the new coverage (11 passed); the gate in `run_translation` was not touched this cycle.
+
+### Proof (exactly as run)
+
+- Premise, against the pinned wheel: `uv pip install --no-deps --target /tmp/nllw_pkg nllw==0.1.6`, then `hasattr(OnlineTranslation, "provides_drafts")` -> `False`, `'provides_drafts' in nllw/translation.py` -> `False`, and `process()` returns `TimedText(text='')` beside `TimedText(text='bonjour')` — the buffer is `tokenizer.decode(new_buffer)`, target text. So the flag is absent, not honest-only-by-default.
+- Red at `d28a340` with the new test and the code stashed (`PYTHONPATH=/tmp/nllw_pkg:. /Users/clkao/git/asr/WhisperLiveKit/.venv/bin/python -m pytest -q tests/test_translation_emission.py -p no:randomly`): `1 failed, 10 passed`, `AssertionError: ([], 'bonjour')` at the drafts assertion — the recorder empty while the live buffer held `bonjour`.
+- Green after: same command -> `11 passed`.
+- Attribution: deleting only `session.provides_drafts = True` from the helper -> `1 failed, 10 passed`, same assertion and line, the other ten green. Both files restored and checked (`shasum -a 256 -c` OK on `core.py`, `translation.py`, the test).
+- Targeted selection: the six-file set (emission, alignatt, caption_events, asr_emission, translation_mlx, backends) -> `89 passed, 1 skipped`; adding `test_retention.py test_session_context.py` -> `103 passed, 1 skipped`. Same counts as cycle 13, so the one-test-for-one-test replacement held.
+- Skip path, plain venv (`PYTHONPATH=.`): `SKIPPED [1] tests/test_translation_emission.py:307: could not import 'nllw'`, `10 passed, 1 skipped`. With `/tmp/nllw_pkg` on the path it runs, not skips.
+- Full suite with the change: `3 failed, 384 passed, 12 skipped, 43 errors`; the same command at stashed `d28a340` -> `3 failed, 384 passed, 12 skipped, 43 errors`, and the three failure ids re-run at clean `d28a340` are the same three (`test_canary_backend` x2, `test_deepgram_compat` x1). The 43 errors are sample-download setup errors in `test_pipeline`/`test_asr_coalescing_pipeline` (environmental, per cycles 8/12/13).
+- `ruff check whisperlivekit/ tests/` -> `All checks passed!`
+
+### Branch state
+
+- Code: commit `15b52b7` on `wlk/caption-display-rebased` (3 files: `core.py`, `translation.py`, `tests/test_translation_emission.py`). Not pushed, PR #449 untouched, nothing posted.
+- Interpreter caveat for future cycles: this worktree has no `.venv`; the runs above use the main checkout's `/Users/clkao/git/asr/WhisperLiveKit/.venv/bin/python` with `PYTHONPATH=.` from the worktree root, which imports the worktree package (confirmed by an emitted warning path under the worktree).
+- State-only: AC-4's "Verified by" gained one clause naming the new test and its red; the bold AC statements, frontmatter, Work, Notes and every prior Stage Report are unchanged.
+
+### Summary
+
+The maintainer's finding is closed at the factory boundary: one `_nllw_translation_session` helper builds every NLLW session and declares `provides_drafts` on it, with the reason (target-text buffer) in its docstring so it is not copied to a source-buffer backend. The emission test now proves the shape through a factory-created session rather than a self-marking mock, and it fails at the previous head exactly as the maintainer described. Left open this cycle: `state.new_translation` still receives the empty placeholder `TimedText` (pre-existing, named in cycle 13's reply).
