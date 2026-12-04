@@ -1,0 +1,15 @@
+{
+  "type": "Briefing",
+  "version": "1",
+  "id": "briefing:8zdhkj86eqshqypzzme2v6ss:validation:attempt-10:revision-1",
+  "question": "Does round 3 close the maintainer's source-buffer defect without silencing genuine target-language drafts, and is delivery to PR #483 ready with the containment rule's proper-noun boundary disclosed rather than fixed?",
+  "artifacts": [
+    {
+      "id": "artifact:8zdhkj86eqshqypzzme2v6ss:validation:attempt-10:revision-1:item-1",
+      "uri": "git-root://state/33c0d986b8c55cc806585788d9b9c734ade878ff/simulst-eval-harness.md",
+      "rev": "sha256:bb760b417c236bb4be212c3e9ab2a40287d074afffee045aa051d800cbeae43e",
+      "mediaType": "text/markdown",
+      "summary": "Validation reproduced both of the maintainer's probes with its own instrument at 7f5aef0 and against a70e4ab, kept genuine drafts working across three shapes, and falsified seven mechanisms; Recommend PASSED, with one deferred boundary and one lost test falsifier recorded."
+    }
+  ]
+}
