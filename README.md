@@ -225,9 +225,11 @@ intact until the maintainer merges.
 When a rework round reaches delivery, read this whole section again before you
 write the reply or push: steps 1 to 5, the noun check, and the rules below.
 
-1. Merge the current upstream `main` into the PR branch and confirm the result
-   is mergeable before claiming delivery. Do not rebase a branch the maintainer
-   has already reviewed.
+1. Do not merge upstream `main` unless the captain asks for it. Confirm the
+   result is mergeable with `git -C {worktree} merge-tree --write-tree origin/main HEAD`
+   and report that evidence instead. A branch that reads `BEHIND` is normal —
+   upstream moves after every push, so being up to date is not a state we can
+   hold. Do not rebase a branch the maintainer has already reviewed.
 2. Resolve a `uv.lock` conflict by regenerating it: `UV_NO_CONFIG=1 uv lock`,
    then `uv lock --check`. Never edit the lock by hand and never let a conflict
    marker reach the commit. `uv lock` needs free disk; it fails with
