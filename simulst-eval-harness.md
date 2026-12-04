@@ -1,6 +1,6 @@
 ---
 title: SimulST eval harness — MLX IWSLT anchor + flagship compare
-status: validation
+status: implementation
 worktree: .worktrees/simulst-eval-harness
 id: 8zdhkj86eqshqypzzme2v6ss
 gates:
@@ -201,9 +201,9 @@ gates:
                 reason: 'Captain: ''ok push and post comment'' — approves closing validation and opening delivery to PR #483. The validator reproduced all three of the maintainer''s items with its own instrument at 5a2df2b and refused nothing; the two supersessions he accepted are the maintainer''s own asks (AC-1''s figure now per source-target pair, AC-4''s schema 3.3).'
               application:
                 target-stage: done
-                state: pending
+                state: superseded
 started: 2026-08-27T19:46:38Z
-pr: "#483"
+pr:
 ---
 
 A SimulST evaluation harness that runs our MLX ASR+MT cascade over the
@@ -1203,6 +1203,29 @@ The stale help string is corrected to name a path to a JSON file while keeping i
 ### Summary
 
 The help string now names what the code does with the value, and the claim is proven by breaking each side in an isolated copy: reverting the wording fails the help case, and both the plain-inline read and a permissive read that accepts either form fail the read case, while the unmutated copy is green. Nothing else moved — one field of the bench parser surface differs between `c563b0b` and `93782d6`, both parsers accept the same four backend names with the same defaults, and both checked-in reports are byte-identical. Tier 1's spot checks reproduce: sacrebleu-identical per-row chrF, corpus aggregation distinct from the row mean, an unchanged corpus blob, schema 3.2. Recommendation: **PASSED**, with finding 1 recorded as polish and finding 3 carried forward unchanged from cycle 7.
+
+#### Cycle 12 — the maintainer's second review: source text in the buffer is not a translation (2026-12-04)
+
+QuentinFuxa reviewed the pushed head `a70e4ab` and asked for changes: one case left to cover. His
+words, and the two probes that reproduce it, are in the round's feedback context.
+
+**The finding is his, and it is sharp.** `observe()` starts the first-translation timestamp on any
+non-empty `buffer_translation`, and the scoring input falls back to that buffer when no committed
+translation exists. A segment backend leaves **source** text there. So a run can name English source
+as its translation, and — worse — the previous round's "a draft was observed" gate passes on that
+source text, which reports a 3.0 s lead for a translation that arrived at 4.0 s. The round that fixed
+the fabricated lead left this door open for segment backends.
+
+**Disposition: `fix`**, authorized by the FO — material, in scope, and this task's file. Three asks:
+a source-buffer-only case with a target reference must report a null first-translation time, an empty
+final translation and chrF 0; a real translation that arrives later sets the first-translation
+timestamp; genuine target-language drafts keep their timestamp and lead. The worker must state the
+rule that tells a target-language draft from source text, and a rule that would still accept
+`"Hello"` as a Chinese translation is refused.
+
+**Delivery.** The gate's earlier approval was superseded by `merge guard --rework`; this round takes a
+successor validation attempt and a fresh approval. `pr` returns to `#483` on the push, and the push
+also merges the upstream `main` that moved after `a70e4ab`.
 
 ## Stage Report: implementation (cycle 11)
 
