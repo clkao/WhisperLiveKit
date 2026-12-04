@@ -872,3 +872,29 @@ The maintainer's reduction is in: the payload is `session`/`t`/`audio_t`/`type`/
 ### Summary
 
 The maintainer's finding is closed at the factory boundary: one `_nllw_translation_session` helper builds every NLLW session and declares `provides_drafts` on it, with the reason (target-text buffer) in its docstring so it is not copied to a source-buffer backend. The emission test now proves the shape through a factory-created session rather than a self-marking mock, and it fails at the previous head exactly as the maintainer described. Left open this cycle: `state.new_translation` still receives the empty placeholder `TimedText` (pre-existing, named in cycle 13's reply).
+
+- Cycle 14 (2026-12-04 maintainer review 6189675465, CHANGES_REQUESTED; delivered): his finding was
+  that the NLLW path still skips its buffer, because `nllw.OnlineTranslation` never declares
+  `provides_drafts` and our test set the flag on its own mock. Verified against the pinned wheel
+  (`uv pip install --no-deps --target /tmp/nllw_pkg nllw==0.1.6`): class, constructor and module
+  all lack the name, and `process()` returns the stable plus a target-text buffer. Fix `8549c4e`:
+  one helper `_nllw_translation_session` in `core.py` builds the session and declares the
+  capability, with the reason in its docstring and a warning against copying it to a
+  source-buffer backend; `online_translation_factory` and both returns of
+  `session_translation_factory` use it, `nllw` stays lazily imported. `_EmptyFinalWithDraft` is
+  deleted and the emission test now builds its session through the factory over stub
+  tokenizer/translator/model, asserting the live buffer and the recorder together. Scope stayed
+  at his two asks: 3 files, +125/-30, no CI change, no client change. FO falsifier: deleting the
+  declaration turns the test red; restoring it verifies the file by hash. Measured at the pushed
+  head with the `translation` extra on PYTHONPATH: 11 passed in the emission file, 89 passed and
+  1 skipped across six suites, ruff clean; without the extra the factory test skips (10 passed,
+  1 skipped), which the reply states in one line. DELIVERY NOTE: the push was first rejected
+  because the maintainer himself had merged `main` into our PR head branch
+  (`81464a8`, authored by him 2026-12-04). That merge was kept and the unpushed fix rebased on
+  top of it; the client branch was restacked onto the new head and force-pushed with a lease on
+  the correct remote tip after one rejected attempt that named the wrong expected SHA. Comment
+  posted (issuecomment-7422324597) with the head named once. Dropped from the draft on the
+  captain's call: a note that `state.new_translation` still receives the empty placeholder
+  `TimedText`. Checked before dropping it: `tokens_alignment.py:120` and `:140` both skip empty
+  text, so nothing renders and the entry ages out under `--retention-seconds`. It is a no-op
+  entry, not a defect, and it stays out of maintainer-facing text.
