@@ -168,7 +168,12 @@ gates:
                 reason: 'Captain directive 2026-12-03 (verbatim): "1" — selects landing the maintainers b2e5eed commit on the PR branch and replying within the validated bounds.'
               application:
                 target-stage: done
-                state: pending
+                state: superseded
+            - id: gate-attempt:p0f67wa79kd56yh3bs0cca2e-validation-9
+              briefing:
+                id: briefing:p0f67wa79kd56yh3bs0cca2e:validation:attempt-9:revision-1
+                digest: sha256:ad507ccc2291e3e2004ec8e4dde41124d651e86092038cbcc94b4b5f12136b3b
+                room-ref: '@review/validation/briefing-9'
 mod-block:
 ---
 

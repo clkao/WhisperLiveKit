@@ -1,0 +1,15 @@
+{
+  "type": "Briefing",
+  "version": "1",
+  "id": "briefing:p0f67wa79kd56yh3bs0cca2e:validation:attempt-9:revision-1",
+  "question": "Do we deliver the two cases the maintainer required before merging, and reply claiming exactly the named shape while disclosing the one-unit limit?",
+  "artifacts": [
+    {
+      "id": "artifact:p0f67wa79kd56yh3bs0cca2e:validation:attempt-9:revision-1:item-1",
+      "uri": "git-root://state/3b1bc61a6efaf95078a0bc2a65a42fdcfe6b3dcb/mlx-qwen3-asr-backend.md",
+      "rev": "sha256:19222f80a2f467fc9263079d698dc41ae55a9c3df1630f47db2081ae0a1637c3",
+      "mediaType": "text/markdown",
+      "summary": "Validation PASSED with bounds on e135b96. Both of his cases are pinned by traces that assert the concatenated client text through finalization; each fails on b2e5eed and in the half-fixed tree lacking its own change, reproduced independently. Case 1 uses the module's casefolded comparison. Case 2 withholds a run of two or more held units; the seeded insertion fuzz drops from 82 of 200 to 1 of 200 with 0 flags introduced by the delta. Nothing else moves: 97 passed and 1 skipped, his two b2e5eed tests and the four French traces green, the rejected alternative still measured as broken. Two things bound the claim. A one-unit re-send survives when a re-decode both inserts inside the held text and drops the held tail; no instrument here can see it, it is not a regression, and on strings it is the same event as the seam repeat case 1 preserves. And 5175 exhaustive-sweep pairs withhold a legitimate multi-unit repetition in the rewrite branch, which his stated invariant requires. If resolved means no duplicate unit of any length the verdict is rejected pending a rule change, and the validator knows of no string rule that reaches it without re-breaking case 1 and fleurs_fr_1739."
+    }
+  ]
+}
