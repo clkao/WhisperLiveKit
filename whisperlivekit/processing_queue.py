@@ -10,6 +10,9 @@ from whisperlivekit.timed_objects import ChangeSpeaker, FlushRequest, Silence
 
 SENTINEL = object()
 _BOUNDARIES = (Silence, ChangeSpeaker, FlushRequest)
+# Poke the translation loop: the audio feed is complete, evaluate the
+# end-of-feed release now (see MlxLlmTranslationSimul.source_complete).
+DRAIN_RELEASE = object()
 
 
 class PipelineClosed(RuntimeError):
@@ -125,7 +128,10 @@ async def get_all_from_queue(
 
     first_item = await queue.get()
     queue.task_done()
-    if first_item is SENTINEL:
+    # Poke markers are control items, never batch payload: DRAIN_RELEASE asks
+    # the translation loop to re-evaluate the end-of-feed release on its own,
+    # so it must reach the consumer as itself rather than inside a token list.
+    if first_item is SENTINEL or first_item is DRAIN_RELEASE:
         return first_item
     if isinstance(first_item, _BOUNDARIES):
         return first_item
@@ -135,7 +141,7 @@ async def get_all_from_queue(
         if not queue._queue:
             break
         next_item = queue._queue[0]
-        if next_item is SENTINEL:
+        if next_item is SENTINEL or next_item is DRAIN_RELEASE:
             break
         if isinstance(next_item, _BOUNDARIES):
             break
