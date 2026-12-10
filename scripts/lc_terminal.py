@@ -259,17 +259,71 @@ class TerminalLines:
 LINES = TerminalLines()
 
 
+class FeedClock:
+    """Seconds of audio handed to the pipeline so far — the recognition-lag anchor.
+
+    In real-time feeding the audio at position ``p`` reached the pipeline
+    ``fed - p`` seconds ago, so a commit whose last committed text ends at
+    ``audio_t_end`` spent ``fed - audio_t_end`` seconds between end of speech and
+    final text. That needs no per-chunk clock and no provisional to start from,
+    so it measures every backend — including one that emits only finals.
+
+    ``paced`` is False when the feed did not hold the audio back to real time
+    (``speed=0``: written as fast as it decodes). The audio at ``p`` was never
+    waiting then, so ``lag`` answers None and the readout says so instead of
+    printing a number that means nothing.
+
+    Each feeder binds the clock to its own count in the only way it can see it:
+    the microphone callback counts the chunks it hands over, the file feeder
+    reads the harness's fed-audio position.
+    """
+
+    def __init__(self, paced: bool = True) -> None:
+        self.paced = paced
+        self._fed = None
+        self._lock = threading.Lock()
+
+    def bind(self, fed) -> None:
+        """Point the clock at a callable returning the seconds fed so far."""
+        with self._lock:
+            self._fed = fed
+
+    def lag(self, audio_t_end: float | None) -> float | None:
+        """Recognition lag for text ending at ``audio_t_end``; None if unmeasurable.
+
+        Negative values clamp to 0: a commit may name a text position past the
+        feed count (the last token's end can be the segment end, which the
+        pipeline knows before the feeder has counted every sample).
+        """
+        if not self.paced or audio_t_end is None:
+            return None
+        with self._lock:
+            fed = self._fed
+        if fed is None:
+            return None
+        return max(0.0, float(fed()) - float(audio_t_end))
+
+
 class StatsTracker:
-    """Live status line on stderr: ASR/MT latency EWMA, MLX memory, commit/emit counts.
+    """Live status line on stderr: recognition lag, MT latency EWMA, MLX memory,
+    commit/emit counts.
 
     Prints one readout per second in place, through the terminal's line
     discipline (``TerminalLines.status``) so it never shares a line with a
     caption row. Enabled by ``--stats`` or ``--mem``; off by default (no output,
     no thread).
+
+    Two figures, both in seconds and both an exponential moving average
+    (alpha 0.3, the same semantics as ``overlay.py``):
+
+      ``lag``  recognition lag: end of speech -> final text. From ``FeedClock``:
+               how long the audio had been waiting when its text was committed.
+      ``mt``   commit -> first emitted target text.
     """
 
-    def __init__(self, lines=None) -> None:
+    def __init__(self, feed=None, lines=None) -> None:
         self._lines = lines if lines is not None else LINES
+        self._feed = feed
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -281,12 +335,11 @@ class StatsTracker:
         except Exception:  # noqa: BLE001
             self._mx = None
         # latency EWMA (exponential moving average, same semantics as overlay.py)
-        self._lat_asr: float | None = None
+        self._lat_lag: float | None = None
         self._lat_mt: float | None = None
         self._lat_alpha = 0.3
-        # utterance timing anchors (monotonic seconds)
-        self._partial_started: float | None = None   # when current partial first appeared
-        self._commit_time: float | None = None       # when last commit landed (for MT delta)
+        # commit -> first target text anchor (monotonic seconds)
+        self._commit_time: float | None = None
         # counters
         self._commits = 0
         self._emits = 0
@@ -311,17 +364,14 @@ class StatsTracker:
         self._lines.clear_status()
 
     # ---- hooks (called from the sink on each state update) ----
-    def on_partial(self, _text: str) -> None:
+    def on_commit(self, audio_t_end: float | None = None) -> None:
+        """One ASR commit whose last committed text ends at ``audio_t_end``."""
         with self._lock:
-            if self._partial_started is None:
-                self._partial_started = time.monotonic()
-
-    def on_commit(self) -> None:
-        with self._lock:
-            if self._partial_started is not None:
-                lat = time.monotonic() - self._partial_started
-                self._lat_asr = lat if self._lat_asr is None else self._lat_asr + self._lat_alpha * (lat - self._lat_asr)
-                self._partial_started = None
+            if self._feed is not None:
+                lag = self._feed.lag(audio_t_end)
+                if lag is not None:
+                    self._lat_lag = (lag if self._lat_lag is None
+                                     else self._lat_lag + self._lat_alpha * (lag - self._lat_lag))
             self._commit_time = time.monotonic()
             self._commits += 1
 
@@ -334,9 +384,10 @@ class StatsTracker:
             self._emits += 1
 
     # ---- status line ----
-    def _line(self) -> str:
+    def line(self) -> str:
+        """The readout as it would be drawn, for the loop and for tests."""
         with self._lock:
-            lat_asr = self._lat_asr
+            lat_lag = self._lat_lag
             lat_mt = self._lat_mt
             commits = self._commits
             emits = self._emits
@@ -348,8 +399,10 @@ class StatsTracker:
                 f" cache {self._mx.get_cache_memory() * g:.2f}G"
                 f" peak {self._mx.get_peak_memory() * g:.2f}G"
             )
-        if lat_asr is not None:
-            parts.append(f"asr {lat_asr:.2f}s")
+        if self._feed is not None and not self._feed.paced:
+            parts.append("lag n/a (unpaced feed)")
+        elif lat_lag is not None:
+            parts.append(f"lag {lat_lag:.2f}s")
         if lat_mt is not None:
             parts.append(f"mt {lat_mt:.2f}s")
         parts.append(f"commit {commits} emit {emits}")
@@ -357,7 +410,7 @@ class StatsTracker:
 
     def _loop(self) -> None:
         while not self._stop.wait(1.0):
-            self._lines.status(self._line())
+            self._lines.status(self.line())
 
 
 # The model's three style tags as terminal markers. The window collapses the
@@ -457,8 +510,6 @@ class TerminalView:
         kind = event.type
         if kind == "transcription_provisional":
             text = _convert_source(self._opencc, event.text)
-            if self._stats is not None:
-                self._stats.on_partial(text)
             with self._lock:
                 self._model.set_partial(text)
         elif kind == "transcription_final":
@@ -482,7 +533,9 @@ class TerminalView:
                     # a later frame does not print the line twice.
                     self._print_frame(layout(self._model.state(), self._history))
             if self._stats is not None:
-                self._stats.on_commit()
+                # ``audio_t`` of a commit is the end of its last committed token:
+                # the end-of-speech anchor the recognition lag is measured from.
+                self._stats.on_commit(event.audio_t)
         elif kind == "translation_provisional":
             text = _convert_target(self._target_opencc, event.text)
             if self._stats is not None:
@@ -615,11 +668,21 @@ async def _await_thread_stop(stop_event):
         await asyncio.sleep(0.02)
 
 
-async def run_file(args, caption_display=None, stop_event=None):
+# The file feeder's playback speed. 1.0 is real time; anything else would have to
+# change ``FeedClock.paced`` with it, because the recognition lag is only
+# meaningful for audio that was actually made to wait.
+FILE_FEED_SPEED = 1.0
+
+
+async def run_file(args, caption_display=None, stop_event=None, feed=None):
     import contextlib
     kwargs = _make_engine_kwargs(args)
     async with TestHarness(caption_display=caption_display, **kwargs) as h:
-        feed_task = asyncio.ensure_future(h.feed(args.audio, speed=1.0))
+        if feed is not None:
+            # The harness already counts the seconds it has handed over; that
+            # count is the feed clock's ``fed``.
+            feed.bind(lambda: h.audio_position)
+        feed_task = asyncio.ensure_future(h.feed(args.audio, speed=FILE_FEED_SPEED))
         # ^C-clean without a helper thread: poll the stop event while the feed
         # runs. A to_thread(Event.wait) waiter would outlive the loop (Event.wait
         # is not interruptible), and the executor's shutdown then joined it for
@@ -639,7 +702,7 @@ async def run_file(args, caption_display=None, stop_event=None):
         await h.finish(timeout=180)
 
 
-async def run_mic(args, caption_display=None, stop_event=None):
+async def run_mic(args, caption_display=None, stop_event=None, feed=None):
     import sounddevice as sd
 
     SAMPLE_RATE = 16000
@@ -687,6 +750,11 @@ async def run_mic(args, caption_display=None, stop_event=None):
     key_thread.start()
 
     _mic_chunks = [0]  # diagnostic: count chunks reaching the processor
+    if feed is not None:
+        # A microphone hands over real time by definition: the chunks it has
+        # delivered are the seconds of audio the pipeline has.
+        feed.bind(lambda: _mic_chunks[0] * CHUNK / SAMPLE_RATE)
+
     def audio_cb(indata, frames, time_info, status):
         if stop.is_set():
             raise sd.CallbackStop
@@ -753,11 +821,11 @@ async def run_mic(args, caption_display=None, stop_event=None):
         key_reader_stop.set()
 
 
-def _run_source(args, caption_display, stop_event):
+def _run_source(args, caption_display, stop_event, feed=None):
     """The coro for the selected --source."""
     if args.source == "file":
-        return run_file(args, caption_display, stop_event)
-    return run_mic(args, caption_display, stop_event)
+        return run_file(args, caption_display, stop_event, feed)
+    return run_mic(args, caption_display, stop_event, feed)
 
 
 def _print_banner(args, src_config, tgt_config) -> None:
@@ -813,6 +881,10 @@ def _print_banner(args, src_config, tgt_config) -> None:
         lines.append(f"Source: file \u00b7 {args.audio}")
     else:
         lines.append("Source: microphone")
+    if args.stats or args.mem:
+        lines.append("Status: lag = recognition lag: end of speech \u2192 final text "
+                     "(fed \u2212 audio_t_end; n/a on an unpaced feed) \u00b7 "
+                     "mt = commit \u2192 first target text")
     print("\n".join(lines), file=sys.stderr, flush=True)
 
 
@@ -877,8 +949,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # --- stats ---
     p.add_argument("--stats", action="store_true",
-                   help="print a live status line (ASR/MT latency, MLX memory, "
-                        "commit/emit counts) to stderr")
+                   help="print a live status line to stderr: recognition lag "
+                        "(end of speech -> final text), MT latency (commit -> first "
+                        "target text), MLX memory and commit/emit counts. The lag "
+                        "reads 'n/a' when the feed is not real-time paced.")
     p.add_argument("--mem", action="store_true",
                    help="alias for --stats (MLX memory readout + latency EWMA)")
 
@@ -962,11 +1036,13 @@ def main() -> None:
     _print_banner(args, src_config, tgt_config)
 
     # --mem's readout is the same StatsTracker in both modes: the window has no
-    # status line of its own, and the caption event stream carries no
-    # per-utterance start time for a view to measure latency from.
+    # status line of its own. Its ``lag`` figure is end-of-speech -> final text,
+    # measured against the feed clock, so it needs no per-utterance start time
+    # from the caption stream and works on a backend that emits only finals.
+    feed = FeedClock(paced=args.source == "mic" or FILE_FEED_SPEED > 0)
     stats = None
     if show_stats:
-        stats = StatsTracker()
+        stats = StatsTracker(feed=feed)
         stats.start()
 
     try:
@@ -996,7 +1072,7 @@ def main() -> None:
             _prev = signal.signal(signal.SIGINT, on_sigint)
             view.start()
             try:
-                asyncio.run(_run_source(args, view, stop_event))
+                asyncio.run(_run_source(args, view, stop_event, feed))
             except KeyboardInterrupt:
                 # Second Ctrl-C: leave rather than wait for the drain again.
                 if stats is not None:
@@ -1024,7 +1100,7 @@ def main() -> None:
         stop_event = threading.Event()     # Ctrl-C: stop the session
         session_done = threading.Event()   # the session ended on its own (file EOF)
         exit_event = threading.Event()     # what the AppKit pump loop waits on
-        coro = _run_source(args, caption_display, stop_event)
+        coro = _run_source(args, caption_display, stop_event, feed)
         worker_error: list = []
 
         def worker():

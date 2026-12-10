@@ -263,6 +263,79 @@ def test_terminal_view_prints_from_its_own_frame_clock():
     assert "[en] Today we discuss laser." in out.getvalue()
 
 
+# ---------------------------------------------------------------------------
+# The recognition-lag figure (end of speech -> final text)
+# ---------------------------------------------------------------------------
+
+def test_recognition_lag_is_the_fed_clock_minus_the_end_of_speech():
+    """The audio at position ``p`` was handed over ``fed - p`` seconds ago, so a
+    commit whose text ends at ``audio_t_end`` took ``fed - audio_t_end``."""
+    driver = _driver()
+    feed = driver.FeedClock(paced=True)
+    feed.bind(lambda: 12.5)
+    assert feed.lag(11.0) == pytest.approx(1.5)
+    assert feed.lag(12.5) == pytest.approx(0.0)
+
+
+def test_recognition_lag_clamps_rather_than_going_negative():
+    """A commit can name a text end past the fed count — the last token's end can
+    be the segment end, which the pipeline knows before the feeder has counted
+    every sample. That is not negative latency, it is zero."""
+    driver = _driver()
+    feed = driver.FeedClock(paced=True)
+    feed.bind(lambda: 4.0)
+    assert feed.lag(4.6) == 0.0
+
+
+def test_an_unpaced_feed_has_no_recognition_lag():
+    """An unpaced feed races ahead, so the audio was never waiting: the number
+    would be wrong, and the clock says so instead of answering."""
+    driver = _driver()
+    feed = driver.FeedClock(paced=False)
+    feed.bind(lambda: 100.0)
+    assert feed.lag(1.0) is None
+    unbound = driver.FeedClock(paced=True)
+    assert unbound.lag(1.0) is None  # no feeder has reported yet
+
+
+def test_the_readout_reports_a_smoothed_recognition_lag():
+    driver = _driver()
+    fed = [3.0]
+    feed = driver.FeedClock(paced=True)
+    feed.bind(lambda: fed[0])
+    stats = driver.StatsTracker(feed=feed)
+    stats.on_commit(2.0)  # 1.0s
+    assert "lag 1.00s" in stats.line()
+    fed[0] = 5.0
+    stats.on_commit(2.0)  # 3.0s, EWMA alpha 0.3: 1.0 + 0.3 * (3.0 - 1.0) = 1.6
+    assert "lag 1.60s" in stats.line()
+
+
+def test_the_readout_marks_the_lag_unmeasurable_on_an_unpaced_feed():
+    driver = _driver()
+    feed = driver.FeedClock(paced=False)
+    feed.bind(lambda: 100.0)
+    stats = driver.StatsTracker(feed=feed)
+    stats.on_commit(1.0)
+    assert "lag n/a (unpaced feed)" in stats.line()
+    assert "lag 0" not in stats.line()
+
+
+def test_a_final_only_commit_carries_the_recognition_lag():
+    """The figure rides the commit event's ``audio_t``, not a provisional seen
+    earlier: a backend that emits only finals (nemotron) reports it too."""
+    driver = _driver()
+    feed = driver.FeedClock(paced=True)
+    feed.bind(lambda: 6.0)
+    stats = driver.StatsTracker(feed=feed)
+    view = driver.TerminalView(
+        lines=driver.TerminalLines(out=io.StringIO(), status_out=io.StringIO()),
+        stats=stats, hold_sec=0.0, clock=_Clock())
+    view.emit(CaptionEvent(t=0.0, audio_t=4.0, type="transcription_final",
+                           text="我們今天"))
+    assert "lag 2.00s" in stats.line()
+
+
 def test_a_caption_row_never_occupies_the_status_readout_line():
     """The ``--mem`` readout and a caption row share one terminal, so the readout
     erases its own row before drawing and a row erases it before printing: the
