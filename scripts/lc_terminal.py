@@ -37,11 +37,12 @@ snapshot's lines or translations, so a row it prints is evidence that the
 caption event stream carried it.
 
 Either way the terminal rows and the ``--mem`` readout share one terminal, so
-both go through one line discipline (``TerminalLines``): on a terminal the last
-row is reserved for the readout by a scroll region and the transcript prints
-inside the region above it, so a caption row never scrolls the readout away;
-when the output is not a terminal, no escape is written at all and the readout
-becomes an occasional plain line.
+both go through one line discipline (``TerminalLines``): on a terminal the
+readout is a footer line — the transcript row is written as an ordinary line
+with the readout erased first and redrawn underneath it — so a caption row is
+never overwritten and never covers the readout; when the output is not a
+terminal, no escape is written at all and the readout becomes an occasional
+plain line.
 
 The overlay path is the production target:
 
@@ -194,26 +195,13 @@ def _make_engine_kwargs(args) -> dict:
 # Sinks (terminal print + overlay)
 # ---------------------------------------------------------------------------
 
-# The readout's place on a terminal: the reserved last row. These are the only
-# sequences the driver writes, and none of them is written when the output is
-# not a terminal.
-_SAVE_CURSOR = "\033[s"
-_RESTORE_CURSOR = "\033[u"
+# The one sequence the driver writes, and only on a terminal: erase the readout
+# line before writing over it. No scroll region, no cursor save/restore.
 _ERASE_ROW = "\033[K"
-_RESET_SCROLL_REGION = "\033[r"
 
 # How often the readout may be printed when the output is not a terminal: a log
 # gets an occasional plain line, not one per frame.
 PLAIN_STATUS_INTERVAL_S = 5.0
-
-
-def _cursor_to(row: int) -> str:
-    return f"\033[{row};1H"
-
-
-def _scroll_region(rows: int) -> str:
-    """Rows 1..rows-1 — everything but the last row, which the readout owns."""
-    return f"\033[1;{rows - 1}r"
 
 
 def _isatty(stream) -> bool:
@@ -228,13 +216,14 @@ class TerminalLines:
 
     The readout used to be drawn with ``\\r`` on stderr, which put it wherever
     the cursor happened to be and let the next caption row scroll it away — the
-    flashing line. It is pinned instead: on a terminal the last row is reserved
-    with a scroll region (``ESC[1;{rows-1}r``) and the transcript prints inside
-    the region, so a caption row scrolls the transcript and never the readout;
-    the readout is drawn on the reserved row under cursor save/restore
-    (``ESC[s``/``ESC[u``), so the transcript's own cursor is untouched. Nothing
-    is redrawn wholesale and no alternate screen is entered: every caption row
-    stays in scrollback.
+    flashing line. The scroll-region form that replaced it was worse: a caption
+    row that wrapped at the region's bottom row scrolled the transcript under
+    the readout and text disappeared. It is a footer now: the readout is the
+    last line of ordinary output, erased (``\\r`` + ``ESC[K``) before a caption
+    row is written and drawn again under it. That needs no terminal state, so
+    there is nothing the transcript can be drawn under. Nothing is redrawn
+    wholesale and no alternate screen is entered: every caption row stays in
+    scrollback.
 
     When either stream is not a terminal (piped, redirected, a test's
     ``StringIO``) not one escape sequence is written, and the readout becomes an
@@ -242,8 +231,7 @@ class TerminalLines:
     readable.
 
     ``begin``/``end`` bracket a session: ``end`` — the driver's ``finally``, so
-    Ctrl-C included — clears the readout, restores the whole scroll region and
-    leaves the cursor on a fresh line.
+    Ctrl-C included — clears the readout and leaves the cursor on a fresh line.
     """
 
     def __init__(self, out=None, status_out=None, clock=None, size=None) -> None:
@@ -284,26 +272,33 @@ class TerminalLines:
         with self._lock:
             if self._pinned:
                 status_out = self._status_stream()
-                status_out.write(_SAVE_CURSOR + _cursor_to(self._rows) + _ERASE_ROW
-                                 + _RESTORE_CURSOR + _RESET_SCROLL_REGION + "\n")
+                status_out.write("\r" + _ERASE_ROW + "\n")
                 status_out.flush()
                 self._pinned = False
         self._uninstall_resize_watch()
 
     # ---- the two writers ----
     def row(self, text: str, stream=None) -> None:
-        """Write one row (a caption line or a notice) inside the transcript region.
+        """Write one transcript row, keeping the footer below it.
 
-        No carriage return and no erase: within the scroll region a terminating
-        newline scrolls the transcript, never the reserved readout row."""
+        A caption row is never overwritten and never written over the readout:
+        the readout line is erased first, the row goes out as an ordinary line,
+        and the readout is drawn again underneath it."""
         with self._lock:
             self._check_resize()
             out = stream if stream is not None else (self._out or sys.stdout)
+            footer = self._pinned
+            if footer:
+                status_out = self._status_stream()
+                status_out.write("\r" + _ERASE_ROW)
+                status_out.flush()
             out.write(text.rstrip("\n") + "\n")
             out.flush()
+            if footer and self._status_text:
+                self._draw_pinned(self._status_text)
 
     def status(self, text: str) -> None:
-        """Draw the readout on the reserved row, or print it as a plain line."""
+        """Draw the readout on the footer line, or print it as a plain line."""
         with self._lock:
             self._status_text = text
             self._check_resize()
@@ -313,14 +308,13 @@ class TerminalLines:
                 self._draw_plain(text)
 
     def clear_status(self) -> None:
-        """Clear the reserved row without redrawing. A plain run has nothing to
+        """Clear the footer line without redrawing. A plain run has nothing to
         clear: its readout lines are ordinary lines."""
         with self._lock:
             if not self._pinned:
                 return
             status_out = self._status_stream()
-            status_out.write(_SAVE_CURSOR + _cursor_to(self._rows) + _ERASE_ROW
-                             + _RESTORE_CURSOR)
+            status_out.write("\r" + _ERASE_ROW)
             status_out.flush()
 
     # ---- the terminal's own state ----
@@ -348,28 +342,32 @@ class TerminalLines:
             self._pin(rows)
 
     def _pin(self, rows: int) -> None:
-        """Confine the transcript to rows 1..rows-1 and sit at the region's bottom."""
+        """Take the footer convention: no scroll region, the readout is a line.
+
+        A scroll region was the first attempt and it made the transcript
+        unreadable: a caption row that wrapped at the region's bottom row
+        scrolled the transcript under the readout. The footer form needs no
+        terminal state at all — the readout is the last line of ordinary output,
+        erased and redrawn around each caption row."""
         self._pinned = True
         self._rows = rows
-        status_out = self._status_stream()
-        status_out.write(_scroll_region(rows) + _cursor_to(rows - 1))
-        status_out.flush()
 
     def _unpin(self) -> None:
-        """Fall back to plain output: reset the region, then write no escapes."""
-        status_out = self._status_stream()
-        status_out.write(_RESET_SCROLL_REGION)
-        status_out.flush()
+        """Fall back to plain output: clear the footer, then write no escapes."""
+        self._status_text = ""
         self._pinned = False
 
     def _draw_pinned(self, text: str) -> None:
-        # A readout wider than the terminal would wrap at the reserved last row
-        # and scroll the whole screen, transcript included: cut it to the row.
+        # A readout wider than the terminal would wrap, and a wrapped footer line
+        # takes two rows the next caption row then has to survive: cut it to the
+        # row.
         if self._columns > 0:
             text = text[: max(1, self._columns - 1)]
         status_out = self._status_stream()
-        status_out.write(_SAVE_CURSOR + _cursor_to(self._rows) + _ERASE_ROW + text
-                         + _RESTORE_CURSOR)
+        # Carriage return + erase: the readout is the current line, redrawn where
+        # the cursor already is. No terminal state, so nothing can be unreadable
+        # because of it.
+        status_out.write("\r" + _ERASE_ROW + text)
         status_out.flush()
 
     def _draw_plain(self, text: str) -> None:
@@ -382,9 +380,9 @@ class TerminalLines:
         status_out.flush()
 
     def _on_one_terminal(self) -> bool:
-        """Both streams on one terminal: the scroll region is terminal-wide
-        state, so reserving a row only means anything when the transcript is on
-        that same terminal."""
+        """Both streams on one terminal: the footer is the terminal's own last
+        line, so keeping a caption row clear of it only means anything when the
+        transcript is on that same terminal."""
         return _isatty(self._out if self._out is not None else sys.stdout) and _isatty(
             self._status_stream())
 
@@ -1229,9 +1227,8 @@ def main() -> None:
     stats = None
     if show_stats:
         stats = StatsTracker(feed=feed)
-        # Pin the readout to the terminal's last row for the whole session; the
-        # ``finally`` below restores the scroll region on every exit, Ctrl-C
-        # included.
+        # Pin the readout to the terminal's footer line for the whole session; the
+        # ``finally`` below clears it on every exit, Ctrl-C included.
         LINES.begin()
         stats.start()
 
@@ -1265,7 +1262,7 @@ def main() -> None:
                 asyncio.run(_run_source(args, view, stop_event, feed))
             except KeyboardInterrupt:
                 # Second Ctrl-C: leave rather than wait for the drain again, but
-                # give the terminal its scroll region back first.
+                # clear the terminal's footer line first.
                 if stats is not None:
                     stats.erase_line()
                 LINES.end()

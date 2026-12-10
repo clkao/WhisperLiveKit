@@ -10,8 +10,9 @@ Three seams are covered here, all without loading a model or touching audio:
   - the terminal view: the same model one screen down, printing
     ``overlay.layout()``'s rows with the model's own styles as markers;
   - the two readout seams: the recognition-lag figure (``FeedClock`` fed the
-    audio position and the commit's text end) and the pinned line discipline
-    that keeps the readout on a reserved row without a terminal to draw on.
+    audio position and the commit's text end) and the footer line discipline
+    that keeps the readout under the transcript row without a terminal to draw
+    on.
 
 The terminal has no other source for a caption row — the FrontData snapshot path
 is gone from the driver — so these tests are also the record that the display
@@ -338,7 +339,7 @@ def test_a_final_only_commit_carries_the_recognition_lag():
 
 
 # ---------------------------------------------------------------------------
-# The pinned readout
+# The readout footer
 # ---------------------------------------------------------------------------
 
 class _Tty(io.StringIO):
@@ -348,66 +349,135 @@ class _Tty(io.StringIO):
         return True
 
 
-def _pinned_lines(rows: int = 24):
+_ESCAPE_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
+
+
+def _escapes(written: str) -> set[str]:
+    return set(_ESCAPE_RE.findall(written))
+
+
+def _assert_footer_only(written: str) -> None:
+    """The footer convention writes one sequence, and it is the row erase.
+
+    ``ESC[s``/``ESC[u`` (cursor save/restore) and ``ESC[1;Nr`` (scroll region)
+    belong to the removed pin form: either one lets a caption row that already
+    reached the screen be moved or scrolled under the readout, which is the bug
+    that made the transcript unreadable."""
+    assert _escapes(written) <= {"\033[K"}, written
+
+
+def _footer_lines(rows: int = 24, columns: int = 80):
     """A line discipline on two fake terminals, with the size under test control."""
     driver = _driver()
     out, status_out = _Tty(), _Tty()
-    size = [80, rows]
+    size = [columns, rows]
     lines = driver.TerminalLines(out=out, status_out=status_out, clock=_Clock(),
                                  size=lambda: tuple(size))
     lines.begin()
     return lines, out, status_out, size
 
 
-def test_the_readout_is_pinned_to_the_last_row():
-    """Rows 1..rows-1 are the transcript's scroll region; the readout is drawn
-    on the reserved last row under cursor save/restore, so the transcript's own
-    cursor is where it was."""
-    lines, _out, status_out, _size = _pinned_lines(rows=24)
-    try:
-        assert status_out.getvalue().count("\033[1;23r") == 1
-        # the transcript begins at the bottom of its region
-        assert status_out.getvalue().count("\033[23;1H") == 1
+def _one_terminal(rows: int = 24, columns: int = 80):
+    """Transcript and readout on ONE terminal, as in a real run: a single stream,
+    so the write order the assertions read is the order the terminal saw."""
+    driver = _driver()
+    terminal = _Tty()
+    size = [columns, rows]
+    lines = driver.TerminalLines(out=terminal, status_out=terminal, clock=_Clock(),
+                                 size=lambda: tuple(size))
+    lines.begin()
+    return lines, terminal, size
 
+
+def test_the_readout_is_drawn_under_the_transcript_row():
+    """``begin`` takes no terminal state at all; the readout is one line, erased
+    and redrawn where the cursor already is, so there is nothing to give back."""
+    lines, _out, status_out, _size = _footer_lines(rows=24)
+    try:
+        assert status_out.getvalue() == ""  # pinning writes nothing
         lines.status("lag 0.42s · mt 0.31s")
-        written = status_out.getvalue()
-        assert written.count("\033[s") == 1
-        assert written.count("\033[u") == 1
-        assert "\033[24;1H\033[Klag 0.42s · mt 0.31s" in written
+        assert status_out.getvalue() == "\r\033[Klag 0.42s · mt 0.31s"
+        _assert_footer_only(status_out.getvalue())
     finally:
         lines.end()
 
 
-def test_a_caption_row_scrolls_the_transcript_and_not_the_readout():
-    """A row is a plain terminated line: no carriage return, no erase, and no
-    write to the readout's stream — the scroll region is what keeps the two
-    apart."""
-    lines, out, status_out, _size = _pinned_lines(rows=24)
+def test_a_caption_row_erases_the_readout_and_redraws_it_underneath():
+    """One caption row: the footer line is erased, the row goes out as an
+    ordinary terminated line, and the readout is drawn again below it — so the
+    transcript keeps every row it printed and the readout sits under the last of
+    them."""
+    lines, out, status_out, _size = _footer_lines(rows=24)
     try:
-        before = status_out.getvalue()
+        lines.status("lag 0.42s")
         lines.row("[en] Today we discuss laser.")
         lines.row("[en] And more.")
         assert out.getvalue() == "[en] Today we discuss laser.\n[en] And more.\n"
         assert "\r" not in out.getvalue() and "\033" not in out.getvalue()
-        assert status_out.getvalue() == before
+        # per row: erase the footer, the row itself, the footer drawn again
+        assert status_out.getvalue() == "\r\033[Klag 0.42s" + (
+            "\r\033[K" + "\r\033[Klag 0.42s") * 2
+        _assert_footer_only(status_out.getvalue())
     finally:
         lines.end()
 
 
-def test_leaving_the_session_restores_the_scroll_region():
-    lines, _out, status_out, _size = _pinned_lines(rows=24)
+def test_a_caption_row_keeps_its_own_line_when_the_readout_is_empty():
+    """No readout has been drawn yet: the row is a plain line and the erase is
+    still written, so a row can never land on a stale footer."""
+    lines, out, status_out, _size = _footer_lines(rows=24)
+    try:
+        lines.row("[en] Today.")
+        assert out.getvalue() == "[en] Today.\n"
+        assert status_out.getvalue() == "\r\033[K"
+    finally:
+        lines.end()
+
+
+def test_a_wrapped_caption_row_is_never_drawn_over():
+    """CL's bug, in test form: with a scroll region a caption row that wrapped at
+    the region's bottom row scrolled the transcript under the readout and text
+    that had been read disappeared.
+
+    On one stream the footer convention has no way to do that: what follows a
+    wrapping caption row is the next line's erase and the readout, and nothing
+    that moves the cursor back onto the row."""
+    lines, terminal, _size = _one_terminal(rows=2)  # 2 rows: no room for a region
+    try:
+        lines.status("lag 0.42s")
+        wrapped = "[en] " + "Today we discuss laser. " * 8
+        assert len(wrapped) > 80 * 2  # wraps twice in an 80-column terminal
+        lines.row(wrapped)
+        written = terminal.getvalue()
+        # what the row cost the terminal: erase, the row, then erase + readout on
+        # the line the row's newline opened — the wrapped row is left intact
+        assert written == ("\r\033[Klag 0.42s" + "\r\033[K" + wrapped + "\n"
+                           + "\r\033[Klag 0.42s")
+        _assert_footer_only(written)
+        # and specifically no cursor movement of any kind after the row
+        assert not re.search(r"\033\[[0-9;]*[ABCDEFGHJKSTfhlmrsu]", written.replace("\033[K", ""))
+    finally:
+        lines.end()
+
+
+def test_leaving_the_session_clears_the_readout():
+    """``end`` is the driver's ``finally`` (Ctrl-C included): it erases the footer
+    and leaves the cursor on a fresh line, so a shell prompt does not land on the
+    readout."""
+    lines, _out, status_out, _size = _footer_lines(rows=24)
     lines.status("lag 0.42s")
     lines.end()
     written = status_out.getvalue()
-    assert written.count("\033[r") == 1
-    assert written.endswith("\033[r\n")  # cursor left on a fresh line
-    lines.end()  # idempotent
-    assert status_out.getvalue().count("\033[r") == 1
+    assert written == "\r\033[Klag 0.42s\r\033[K\n"
+    _assert_footer_only(written)
+    lines.end()  # idempotent: nothing left to clear
+    assert status_out.getvalue() == written
 
 
 def test_a_readout_wider_than_the_terminal_is_cut_to_the_row():
-    """A wrapped readout at the reserved row would scroll the whole screen,
-    transcript included, so it is cut to the terminal's width instead."""
+    """A readout that wrapped would take two rows, and the next caption row would
+    erase the top of it and print over the rest, so it is cut to the terminal's
+    width: at 20 columns, 19 characters, never a wrap at the last column."""
     driver = _driver()
     out, status_out = _Tty(), _Tty()
     lines = driver.TerminalLines(out=out, status_out=status_out, clock=_Clock(),
@@ -415,35 +485,34 @@ def test_a_readout_wider_than_the_terminal_is_cut_to_the_row():
     lines.begin()
     try:
         lines.status("MLX active 1.01G cache 0.75G peak 1.56G · lag 0.96s · commit 1")
-        # 20 columns: 19 characters, never a wrap at the last column
-        assert "\033[24;1H\033[KMLX active 1.01G ca\033[u" in status_out.getvalue()
+        assert status_out.getvalue() == "\r\033[KMLX active 1.01G ca"
     finally:
         lines.end()
 
 
-def test_a_resize_repins_the_region_for_the_new_height():
-    lines, _out, status_out, size = _pinned_lines(rows=24)
+def test_a_resize_cuts_the_readout_to_the_new_width():
+    """A resize re-reads the size: the footer needs no terminal state redrawn,
+    only the new width, so the next readout is cut to it."""
+    lines, _out, status_out, size = _footer_lines(rows=24, columns=80)
     try:
-        size[1] = 40
+        size[0], size[1] = 20, 40
         lines.on_resize()  # what SIGWINCH sets
-        lines.status("lag 0.42s")
-        written = status_out.getvalue()
-        assert written.count("\033[1;39r") == 1
-        assert "\033[40;1H\033[Klag 0.42s" in written
+        lines.status("lag 0.42s · mt 0.31s")
+        assert status_out.getvalue() == "\r\033[Klag 0.42s · mt 0.31"
+        _assert_footer_only(status_out.getvalue())
     finally:
         lines.end()
 
 
 def test_a_resize_to_an_unusable_size_falls_back_to_plain_lines():
-    """A height that cannot hold a reserved row (or cannot be read) degrades to
-    the non-terminal path rather than drawing at a row that is not there."""
-    lines, out, status_out, size = _pinned_lines(rows=24)
+    """A height that cannot hold a footer (or cannot be read) degrades to the
+    non-terminal path: an ordinary line, then no escape at all."""
+    lines, out, status_out, size = _footer_lines(rows=24)
     size[1] = 1
     lines.on_resize()
     lines.status("lag 0.42s")
     written = status_out.getvalue()
-    assert written.count("\033[r") == 1
-    assert written.endswith("lag 0.42s\n")
+    assert written == "lag 0.42s\n"
     lines.row("[en] Today.")
     lines.end()
     assert status_out.getvalue() == written  # no further escape, no clear
