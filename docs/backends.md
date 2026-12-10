@@ -219,31 +219,24 @@ pip install 'whisperlivekit[mlx-qwen3-asr]'
 wlk --backend mlx-qwen3-asr --language fr
 ```
 
-The adapter commits the model's stable prefix and drains `finish_streaming()`
-on pauses, speaker changes and EOF. In 0.4.x that call re-decodes the bounded
-window together with the pending tail and replaces the window text with the
-result, so a segment's text is produced once: the adapter commits only the part
-clients do not already hold. WLK owns voice activity detection. Model loading
-and warmup run once at engine startup; sessions have separate decoder state and
-share a serialized model. Session language (including `auto`) and terminology
-context are passed to the native stream, which uses the session language for
-every window decode.
+The adapter drains `finish_streaming()` on pauses, speaker changes and EOF and
+commits that decode's text for the whole utterance. In 0.4.x the call re-decodes
+the bounded window together with the pending tail and replaces the window text
+with the result, so a segment's text is produced once. Nothing is committed on
+an inference tick between boundaries: committed tokens are append-only
+downstream, so committing a window decode mid-utterance would freeze text the
+finalize decode is entitled to rewrite, and a correction could then only be
+glued onto the frozen prefix (`the number is eight` plus `802.11a` reaching the
+client as `the number is eight802.11a`). Between boundaries the window text is
+the revisable tail a client reads through `get_buffer()`. WLK owns voice activity
+detection. Model loading and warmup run once at engine startup; sessions have
+separate decoder state and share a serialized model. Session language (including
+`auto`) and terminology context are passed to the native stream, which uses the
+session language for every window decode.
 
-`stable_text` stays empty for the first two chunks of a window, so a short
-utterance would otherwise commit nothing before its pause. While the library
-reports no stable prefix, the adapter commits the units two consecutive window
-decodes agree on (LocalAgreement-1) and holds the last five units back; CJK
-text is compared per character so the prefix can advance inside a Chinese
-sentence. A reported prefix that is not a prefix of the current text, or that
-rewrites text already committed (upstream issue #31), is appended instead of
-aborting the session: committed text cannot be taken back, so the wording a
-client already renders stays and only the candidate's units beyond the ones
-clients hold are sent, with a separator when the held text does not end with
-one. Aligning that append on units is what keeps a rewritten span from being
-glued onto the held text — a character cutoff used to deliver `montagnesD'une`
-for `Une des montagnes` followed by `D'une des montagnes`. A pause whose
-leftover audio cannot be decoded — the log-mel frontend needs more than 200
-samples — ends the segment without a final decode instead of raising.
+A pause whose leftover audio cannot be decoded — the log-mel frontend needs more
+than 200 samples — ends the segment without a final decode instead of raising,
+and keeps the text earlier chunks produced.
 
 `--mlx-qwen3-asr-finalization-mode accuracy|latency` is accepted for API
 compatibility with earlier versions; 0.4.x decodes the pending tail in both

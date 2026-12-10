@@ -18,7 +18,6 @@ import pytest
 from whisperlivekit.asr_mlx_qwen3 import (
     MlxQwen3ASR,
     MlxQwen3AsrOnlineProcessor,
-    _append_only_delta,
 )
 from whisperlivekit.audio_processor import SENTINEL, AudioProcessor
 from whisperlivekit.caption_events import EventTap
@@ -110,10 +109,11 @@ def test_pause_eof_and_new_speaker_preserve_spaces_and_commit_once(native):
     native.finals.append('Bonjour le monde.')
     online.insert_audio_chunk(np.zeros(32000), 4.0)
     committed, _ = online.process_iter()
-    assert text(committed) == 'Bonjour'
-    assert online.get_buffer().text == ' le monde'
+    assert text(committed) == ''
+    assert online.get_buffer().text == 'Bonjour le monde'
     tokens, _ = online.start_silence()
     committed += tokens
+    assert text(tokens) == 'Bonjour le monde.'
     assert online.finish()[0] == []
     assert online.get_buffer().text == ''
     online.end_silence(1, 4)
@@ -123,7 +123,8 @@ def test_pause_eof_and_new_speaker_preserve_spaces_and_commit_once(native):
     tokens, _ = online.new_speaker()
     committed += tokens
     assert text(committed) == 'Bonjour le monde. Dernière phrase sans ponctuation'
-    assert [(t.start, t.end) for t in committed] == [(0, 4), (4, 4), (5, 6)]
+    # One token per utterance boundary: the pause and the speaker change.
+    assert [(t.start, t.end) for t in committed] == [(0, 4), (5, 6)]
     assert online.finish()[0] == []
 
 
@@ -190,32 +191,56 @@ def test_sessions_keep_their_language_context_and_cjk_boundaries(native):
     assert shared.language == 'French' and shared.hotwords == 'WLK'
 
 
-def test_native_stable_prefix_is_committed_verbatim(native):
+def test_window_text_stays_provisional_until_the_boundary(native):
     online = MlxQwen3AsrOnlineProcessor(shared_asr())
     online.insert_audio_chunk(np.zeros(32000), 2.0)
     online.process_iter()
     native.script.append(('fish and chips are ready', 'fish and chips'))
     online.insert_audio_chunk(np.zeros(32000), 4.0)
     committed, _ = online.process_iter()
-    # Two decodes are needed for the agreed-prefix fallback, so only the native
-    # stable prefix can produce this token.
-    assert text(committed) == 'fish and chips'
-    assert online.get_buffer().text == ' are ready'
+    # Committed text is append-only downstream, so a mid-utterance commit would
+    # freeze text the finalize decode is allowed to rewrite.
+    assert text(committed) == ''
+    assert online.get_buffer().text == 'fish and chips are ready'
+    native.finals.append('Fish and chips are ready.')
+    tokens, _ = online.start_silence()
+    assert text(tokens) == 'Fish and chips are ready.'
+    assert online.get_buffer().text == ''
 
 
-def test_agreed_prefix_commits_before_the_native_split_starts(native):
+def test_finalize_correction_replaces_the_provisional_numeral(native):
+    """The frozen-prefix defect: streamed "eight", finalize "802.11a".
+
+    Asserted on the token stream a client receives, because that is what the
+    append-only repair damages; with a per-tick commit the client ends at
+    "the number is eight802.11a".
+    """
     online = MlxQwen3AsrOnlineProcessor(shared_asr())
     online.insert_audio_chunk(np.zeros(32000), 2.0)
     online.process_iter()
-    native.script.append(('the quick brown fox jumps over', ''))
+    # The library reports the numeral as stable mid-utterance, which is what a
+    # per-tick commit would freeze.
+    native.script.append(('the number is eight', 'the number is eight'))
+    online.insert_audio_chunk(np.zeros(32000), 4.0)
+    committed, _ = online.process_iter()
+    native.finals.append('the number is 802.11a')
+    tokens, _ = online.finish()
+    client_text = text(committed + tokens)
+    assert 'eight802' not in client_text, client_text
+    assert client_text == 'the number is 802.11a'
+    assert committed == []
+
+
+def test_finalize_rewrite_of_a_committed_prefix_is_not_duplicated(native):
+    online = MlxQwen3AsrOnlineProcessor(shared_asr())
+    online.insert_audio_chunk(np.zeros(32000), 2.0)
+    online.process_iter()
+    native.script.append(('我们去了Co', '我们去了Co'))
     online.insert_audio_chunk(np.zeros(32000), 4.0)
     assert text(online.process_iter()[0]) == ''
-    native.script.append(('the quick brown fox jumps over the lazy dog', ''))
-    online.insert_audio_chunk(np.zeros(32000), 6.0)
-    committed, _ = online.process_iter()
-    # Six units agreed across two decodes; the five-unit hold-back keeps one.
-    assert text(committed) == 'the'
-    assert online.get_buffer().text == ' quick brown fox jumps over the lazy dog'
+    native.finals.append('我们去了科蒂纳。')
+    tokens, _ = online.start_silence()
+    assert text(tokens) == '我们去了科蒂纳。'
 
 
 # Upstream issue #31's pure-string reproduction pairs, in the order the library
@@ -236,81 +261,6 @@ ISSUE_31_SPLIT = [
 ]
 
 
-# The maintainer's four glued-join traces from the 30-clip French FLEURS run on
-# 91d2b01 (`/tmp/wlk18/91-fr.json`), each a full hypothesis of that run: the text
-# clients held, the window text that rewrote it, the text the client must end up
-# with, and the glued string the run actually delivered. All four reproduce on
-# 91d2b01 and none of them comes from a capitalised rewrite only: `1836`'s seam
-# is lowercase and `1913` keeps the word it revises.
-REWRITTEN_SPAN_TRACES = [
-    pytest.param(
-        'Situé au sommet Une des montagnes',
-        "Situé au sommet D'une des montagnes au nord de la Meck, la grotte est "
-        'totalement isolée du reste du monde.',
-        'Situé au sommet Une des montagnes au nord de la Meck, la grotte est '
-        'totalement isolée du reste du monde.',
-        "montagnesD'une",
-        id='fleurs_fr_1739',
-    ),
-    pytest.param(
-        "Les Sans d'arbon sont la",
-        "Les Sans d'arbon C'est la plus grande ceinture de mangrove côtière du "
-        "monde, s'étendant sur quatre-vingt kilomètres cinquante miles depuis la "
-        "côte jusqu'à l'arrière pays bangladais et indien.",
-        "Les Sans d'arbon sont la plus grande ceinture de mangrove côtière du "
-        "monde, s'étendant sur quatre-vingt kilomètres cinquante miles depuis la "
-        "côte jusqu'à l'arrière pays bangladais et indien.",
-        "laC'est",
-        id='fleurs_fr_1893',
-    ),
-    pytest.param(
-        'Le mouvement du',
-        'Le mouvement Roussement du ting ne ressemble pas roussement en pluie de '
-        'liant mais plutôt à une phrase dans les mots serait des cris et des '
-        'grondements',
-        'Le mouvement du ting ne ressemble pas roussement en pluie de liant mais '
-        'plutôt à une phrase dans les mots serait des cris et des grondements',
-        'duRoussement',
-        id='fleurs_fr_1913',
-    ),
-    pytest.param(
-        "Depuis l'Antiquité. Les peuples sont familiers des éléments chimiques de "
-        "base comme l'or. L'argent et le cuivre. car il se trouve dans",
-        "Depuis l'Antiquité. Les peuples sont familiers des éléments chimiques de "
-        "base comme l'or. L'argent et le cuivre. car il se trouve ds se trouvent "
-        "dans la nature sous forme brute et sont assez simples à miner à l'aide "
-        "d'outils primitifs",
-        "Depuis l'Antiquité. Les peuples sont familiers des éléments chimiques de "
-        "base comme l'or. L'argent et le cuivre. car il se trouve dans se "
-        "trouvent dans la nature sous forme brute et sont assez simples à miner "
-        "à l'aide d'outils primitifs",
-        'danss se trouvent',
-        id='fleurs_fr_1836',
-    ),
-]
-
-
-@pytest.mark.parametrize(('held', 'candidate', 'expected', 'glued'), REWRITTEN_SPAN_TRACES)
-def test_a_rewritten_span_is_appended_at_a_unit_boundary(
-    held, candidate, expected, glued
-):
-    """A candidate that rewrites held text appends from the next unit.
-
-    Aligning the append on a shared character prefix cuts inside a word, which
-    is what delivered `montagnesD'une`, `laC'est`, `duRoussement` and
-    `danss se trouvent` to clients; a unit cutoff cannot. Cutting the append on
-    units instead of characters is the whole change, so restoring the character
-    cutoff fails every one of these four.
-    """
-    delta = _append_only_delta(held, candidate)
-    assert held + delta == expected
-    # The wording the client already renders is never taken back...
-    assert expected.startswith(held)
-    # ...and the seam is a separator, not two words run together.
-    assert delta.startswith(' ') and not held.endswith(' ')
-    assert glued not in held + delta
-
-
 @pytest.mark.parametrize(("held", "candidate"), [
     ("very", "very very good"),
     ("人", "人人都知道"),
@@ -320,67 +270,12 @@ def test_repetitions_survive_preview_and_final_commit(native, held, candidate):
     native.script.append((candidate, held))
     online.insert_audio_chunk(np.zeros(32000), 2.0)
     committed, _ = online.process_iter()
-    assert text(committed) == held
-    assert text(committed) + online.get_buffer().text == candidate
+    assert text(committed) == ''
+    # The whole window is provisional, repeated words included: nothing the
+    # finalize decode can still rewrite has reached a client yet.
+    assert online.get_buffer().text == candidate
     final, _ = online.finish()
     assert text(committed + final) == candidate
-
-
-def test_a_rewrite_that_keeps_the_last_held_word_does_not_repeat_it():
-    # 1913's candidate keeps 'du' across the rewrite. Appending from the unit
-    # count alone would send 'du' twice; a candidate unit equal to the last held
-    # unit is skipped, so the client reads 'du ting'.
-    delta = _append_only_delta(
-        'Le mouvement du', 'Le mouvement Roussement du ting ne ressemble pas'
-    )
-    assert delta == ' ting ne ressemble pas'
-
-
-def test_cjk_revisions_advance_one_character_at_a_time():
-    # CJK runs without separators, so a unit is one character and the append
-    # starts at the character clients hold; the fragment before it stays put.
-    assert _append_only_delta('甲乙', '甲丙丁戊') == '丁戊'
-    # A Latin token is one unit, so the four characters plus 'Co' put the
-    # boundary at '蒂'.
-    assert _append_only_delta('我们去了Co', '我们去了科蒂纳。') == '蒂纳。'
-
-
-def test_a_rewrite_of_the_last_held_unit_is_dropped_not_glued():
-    # The case that motivated committing only at boundaries: provisional "the
-    # number is eight", finalize "the number is 802.11a". Under a character
-    # cutoff the correction was glued on (`the number is eight802.11a`); under a
-    # unit cutoff it cannot reach a client that already renders "eight", so the
-    # held wording stays and nothing is concatenated.
-    held = 'the number is eight'
-    assert _append_only_delta(held, 'the number is 802.11a') == ''
-    assert 'eight802' not in held
-
-
-def test_a_candidate_that_retracts_sends_nothing():
-    # Clients already render the longer text, so a shorter candidate adds
-    # nothing. A candidate that only changes the last held unit cannot reach
-    # them either: `fish and chips.` keeps the units they hold, punctuation
-    # included, and the next unit is what gets appended.
-    assert _append_only_delta('fish and chips', 'fish and') == ''
-    assert _append_only_delta('fish and chips', 'fish and chips.') == ''
-    assert _append_only_delta('fish and chips', 'fish and chips. Today') == ' Today'
-
-
-@pytest.mark.parametrize(('previous_stable', 'new_text', 'candidate', 'expected'), [
-    # Only the part the client does not already hold; the revision's tail comes
-    # with the next window instead of repeating the fragment.
-    ('我们去了Co', '我们去了科蒂纳。', '我们去了Co', '我们去了Co蒂纳。'),
-    # '丁戊' follows the two characters clients hold; '丙' is inside their span.
-    ('甲乙', '甲丙丁戊己庚辛壬癸', '甲丙丁戊', '甲乙丁戊己庚辛壬癸'),
-    ('甲乙丙', '甲乙丙丁戊己庚', '甲乙丙', '甲乙丙丁戊己庚'),
-    ('', 'one two three four five six', 'one', 'one two three four five six'),
-])
-def test_issue_31_candidates_are_absorbed_as_appends(
-    previous_stable, new_text, candidate, expected
-):
-    held = previous_stable + _append_only_delta(previous_stable, candidate)
-    held += _append_only_delta(held, new_text)
-    assert held == expected
 
 
 def test_issue_31_revision_neither_raises_nor_repeats_at_a_pause(native):
@@ -390,34 +285,32 @@ def test_issue_31_revision_neither_raises_nor_repeats_at_a_pause(native):
     native.script.append(('我们去了科蒂纳', '我们去了Co'))
     online.insert_audio_chunk(np.zeros(32000), 4.0)
     committed, _ = online.process_iter()
-    assert text(committed) == '我们去了Co'
-    # Past the units clients hold, not the whole fragment again.
-    assert online.get_buffer().text == '蒂纳'
+    assert text(committed) == ''
+    assert online.get_buffer().text == '我们去了科蒂纳'
     native.finals.append('我们去了科蒂纳。')
     tokens, _ = online.start_silence()
-    assert text(committed + tokens) == '我们去了Co蒂纳。'
+    assert text(committed + tokens) == '我们去了科蒂纳。'
     assert online.get_buffer().text == ''
 
 
-def test_issue_31_rewrite_is_absorbed_once(native):
+def test_issue_31_rewrite_reaches_the_client_once_at_the_pause(native):
     online = MlxQwen3AsrOnlineProcessor(shared_asr())
     online.insert_audio_chunk(np.zeros(32000), 2.0)
     online.process_iter()
     native.script.append(('甲乙丙丁戊己庚', '甲乙'))
     online.insert_audio_chunk(np.zeros(32000), 4.0)
-    committed, _ = online.process_iter()
-    assert text(committed) == '甲乙'
+    assert text(online.process_iter()[0]) == ''
     # The library rewrites the already-stable prefix (issue #31, case 2).
     native.script.append(('甲丙丁戊己庚辛壬癸', '甲丙丁戊'))
     online.insert_audio_chunk(np.zeros(32000), 6.0)
-    committed += online.process_iter()[0]
-    assert text(committed) == '甲乙丁戊'
-    assert online.get_buffer().text == '己庚辛壬癸'
+    committed, _ = online.process_iter()
+    assert text(committed) == ''
+    assert online.get_buffer().text == '甲丙丁戊己庚辛壬癸'
     native.finals.append('甲丙丁戊己庚辛壬癸')
     tokens, _ = online.start_silence()
-    # '丁戊' reaches the client once even though two decodes report it, and '丙'
-    # inside the span they already hold stays as it was sent.
-    assert text(committed + tokens) == '甲乙丁戊己庚辛壬癸'
+    # The rewrite reaches the client once, as the finalize text; neither the
+    # abandoned window nor the reported prefix is appended to it.
+    assert text(committed + tokens) == '甲丙丁戊己庚辛壬癸'
 
 
 @pytest.mark.parametrize(('previous_stable', 'new_text', 'candidate'), ISSUE_31_SPLIT)
@@ -497,13 +390,13 @@ async def test_pause_in_audio_commits_each_sentence_once(native):
 async def test_a_case_only_redecode_keeps_a_repeated_word_through_finalization(native):
     """A finalize decode that changes only capitalization keeps a repeated word.
 
-    held      = 'The report measures that'
-    candidate = 'the report measures that that committee'
+    provisional = 'The report measures that'
+    finalize    = 'the report measures that that committee'
 
-    The candidate extends the held text and differs from it only in the case of
-    its first letter. Read as a rewrite, the unit guard takes the second `that`
-    for a repeat of the last held unit and the client ends up with `that
-    committee`; comparing the shared prefix without case keeps it.
+    Read as an append onto the provisional text, the second `that` looks like a
+    repeat of the last unit a client holds and is dropped: the per-tick commit
+    path ended at `The report measures that committee`. The utterance is the
+    finalize decode, so both `that` reach the client.
     """
     processor = _audio_processor(MlxQwen3AsrOnlineProcessor(shared_asr()))
     native.script += [('The report measures that', 'The report measures that')]
@@ -514,20 +407,23 @@ async def test_a_case_only_redecode_keeps_a_repeated_word_through_finalization(n
     ])
 
     assert processor.processing_error is None
-    assert text(processor.state.tokens) == 'The report measures that that committee'
+    # The finalize decode's own casing, which the frozen-prefix path used to take
+    # from the provisional text a client already held.
+    assert text(processor.state.tokens) == 'the report measures that that committee'
     assert processor.state.buffer_transcription.text == ''
 
 
 @pytest.mark.asyncio
 async def test_an_insertion_inside_the_held_text_is_not_sent_twice(native):
-    """A re-decode that inserts words inside the held text re-sends no held span.
+    """A finalize decode that inserts words mid-utterance reaches the client once.
 
-    held      = 'alpha beta delta echo'
-    candidate = 'alpha beta xray yankee delta echo foxtrot'
+    provisional = 'alpha beta delta echo'
+    finalize    = 'alpha beta xray yankee delta echo foxtrot'
 
-    Counting held units and appending the candidate's units beyond them lands
-    inside the re-stated tail, so the client reads `delta echo` twice and cannot
-    take it back; the append has to start past the run the client already holds.
+    A per-tick commit froze `alpha beta delta echo`, and appending the finalize
+    text's tail re-stated `delta echo`: the client read it twice and could not
+    take it back. One commit of the finalize decode shows the inserted words and
+    the re-stated tail once.
     """
     processor = _audio_processor(MlxQwen3AsrOnlineProcessor(shared_asr()))
     native.script += [('alpha beta delta echo', 'alpha beta delta echo')]
@@ -539,7 +435,7 @@ async def test_an_insertion_inside_the_held_text_is_not_sent_twice(native):
 
     assert processor.processing_error is None
     client = text(processor.state.tokens)
-    assert client == 'alpha beta delta echo foxtrot'
+    assert client == 'alpha beta xray yankee delta echo foxtrot'
     assert client.count('delta echo') == 1
     assert processor.state.buffer_transcription.text == ''
 
@@ -576,26 +472,6 @@ async def _drive(processor, items):
         await processor.transcription_queue.put(item)
     await processor.transcription_queue.put(SENTINEL)
     await processor.transcription_processor()
-
-
-def test_case_only_revision_at_segment_start_does_not_duplicate():
-    """The maintainer's trace: only the first letter changed case.
-
-    held      = 'là il y a eu tel'
-    candidate = 'Là il y a eu tel second de silence et je repars'
-    """
-    held = "là il y a eu tel"
-    delta = _append_only_delta(held, "Là il y a eu tel second de silence et je repars")
-    assert delta == " second de silence et je repars"
-    assert held + delta == "là il y a eu tel second de silence et je repars"
-
-
-def test_case_only_revision_keeps_no_duplicate_on_fleurs_fr_1935():
-    delta = _append_only_delta(
-        "cependant ce n'est pas vrai bien",
-        "Cependant ce n'est pas vrai bien qu'il y ait une raison",
-    )
-    assert delta == " qu'il y ait une raison"
 
 
 @pytest.mark.parametrize("size", ["0.6b", "1.7b"])
