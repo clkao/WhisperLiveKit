@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.11,<3.14"
 # dependencies = [
-#   "whisperlivekit @ git+https://github.com/clkao/WhisperLiveKit@wlk/lc-driver",
+#   "whisperlivekit @ git+https://github.com/clkao/WhisperLiveKit@4dd5a3e",
 #   "mlx-qwen3-asr",
 #   "mlx-audio",
 #   "sounddevice",
