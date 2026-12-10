@@ -175,6 +175,10 @@ def _make_engine_kwargs(args) -> dict:
         # context (see ``main``: rejected for backends without one).
         if args.hotwords:
             kw["mlx_qwen3_asr_context"] = args.hotwords
+    elif args.backend == "nemotron-mlx-asr":
+        # The nemotron backend reads only its own config field and ignores
+        # model_size, so the quant is selected here or not at all.
+        kw["nemotron_mlx_asr_model"] = args.nemotron_mlx_asr_model
     # --event-log: the AudioProcessor opens the JSONL sink itself and fans the
     # caption event stream out to it alongside the display consumer.
     if args.event_log:
@@ -762,6 +766,8 @@ def _print_banner(args, src_config, tgt_config) -> None:
     lines.append(f"ASR: {args.backend}")
     if args.backend == "mlx-qwen3-asr":
         lines.append(f"ASR model: {args.mlx_qwen3_asr_model}")
+    elif args.backend == "nemotron-mlx-asr":
+        lines.append(f"ASR model: {args.nemotron_mlx_asr_model}")
     lines.append("ASR finalize: streaming only (this base has no two-pass re-decode)")
     if args.target_language:
         mt_mode = "simultaneous" if args.simultaneous else "serial"
@@ -837,6 +843,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="ASR backend (default nemotron-mlx-asr, the in-process MLX "
                         "transducer; the choice list is whisperlivekit's own --backend "
                         "surface)")
+    p.add_argument("--nemotron-mlx-asr-model",
+                   default="mlx-community/nemotron-3.5-asr-streaming-0.6b",
+                   help="Nemotron MLX model id or local path, e.g. "
+                        "mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit")
     p.add_argument("--mlx-qwen3-asr-model", default="mlx-community/Qwen3-ASR-0.6B-8bit",
                    help="ASR model id, passed only for --backend mlx-qwen3-asr, the "
                         "adapter that reads it")
