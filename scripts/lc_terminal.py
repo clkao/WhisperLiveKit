@@ -1,4 +1,15 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = [
+#   "whisperlivekit @ git+https://github.com/clkao/WhisperLiveKit@wlk/lc-driver",
+#   "mlx-qwen3-asr",
+#   "mlx-audio",
+#   "sounddevice",
+#   "opencc-python-reimplemented",
+# ]
+# ///
+
 """In-process captioning on WhisperLiveKit — terminal output OR native overlay.
 
 In-process: no server, no WebSocket. Builds the pipeline through
