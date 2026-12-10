@@ -133,22 +133,28 @@ def _make_engine_kwargs(args) -> dict:
         "pcm_input": True,
         "backend": args.backend,
         "target_language": args.target_language,
-        "translation_backend": "mlx-llm-mt",
-        "mlx_llm_mt_model": args.mlx_llm_mt_model,
         # WLK defaults to 5s pause-segmentation (too long — utterances merge into
         # one growing line). The VAD fires short silence events (0.1-0.3s), so the
         # threshold must be low to split at natural speech pauses.
         "pause_segmentation_seconds": float(os.environ.get("LC_PAUSE", "0.35")),
-        "mlx_llm_mt_simul_soft_max_s": float(os.environ.get("LC_SOFT_MAX", "4.0")),
-        "mlx_llm_mt_simul_hard_max_s": float(os.environ.get("LC_HARD_MAX", "20.0")),
-        # Simultaneous MT: AlignAtt commit policy over the calibrated heads.
-        "mlx_llm_mt_simultaneous": bool(args.simultaneous),
-        "mlx_llm_mt_simul_commit": args.simul_commit,
-        "mlx_llm_mt_simul_frontier": args.simul_frontier,
-        "mlx_llm_mt_simul_hold_back_s": args.simul_hold_back,
         # Single-presenter use case: no speaker diarization, so no [S1] markers.
         "diarization": False,
     }
+    # No --target-language means transcription only. The engine builds a
+    # translator only when target_language is set, and the config rejects an
+    # unknown backend name, so the MT keys are omitted rather than blanked.
+    if args.target_language:
+        kw.update({
+            "translation_backend": "mlx-llm-mt",
+            "mlx_llm_mt_model": args.mlx_llm_mt_model,
+            "mlx_llm_mt_simul_soft_max_s": float(os.environ.get("LC_SOFT_MAX", "4.0")),
+            "mlx_llm_mt_simul_hard_max_s": float(os.environ.get("LC_HARD_MAX", "20.0")),
+            # Simultaneous MT: AlignAtt commit policy over the calibrated heads.
+            "mlx_llm_mt_simultaneous": bool(args.simultaneous),
+            "mlx_llm_mt_simul_commit": args.simul_commit,
+            "mlx_llm_mt_simul_frontier": args.simul_frontier,
+            "mlx_llm_mt_simul_hold_back_s": args.simul_hold_back,
+        })
     # ASR model selection is per backend and each backend's id is its own config
     # field, so only the selected backend's key is passed: an unknown key fails
     # inside WhisperLiveKitConfig.
@@ -438,11 +444,25 @@ class TerminalView:
             with self._lock:
                 self._model.set_partial(text)
         elif kind == "transcription_final":
+            committed = _convert_source(self._opencc, event.text or "").strip()
             with self._lock:
-                current = self._model.state().partial
-                if current:
-                    self._history.append(current)
+                current = self._model.state().partial.strip()
+                # The source row comes from the live partial when the backend
+                # emits one, and from the commit's own text when it does not:
+                # a chunk-committing backend (an RNNT such as nemotron) sends no
+                # transcription_provisional events at all, so keying the printed
+                # line off the partial alone silently printed nothing.
+                line = current or committed
+                if line:
+                    self._history.append(line)
                 self._model.clear_partial()
+                if line and not current:
+                    # No partial existed, so the model is not dirty and no frame
+                    # would follow: a chunk-committing backend emits only finals,
+                    # and its line would sit in the history unprinted. Render the
+                    # frame here; _print_frame keeps the printed-history index, so
+                    # a later frame does not print the line twice.
+                    self._print_frame(layout(self._model.state(), self._history))
             if self._stats is not None:
                 self._stats.on_commit()
         elif kind == "translation_provisional":
@@ -689,7 +709,8 @@ async def run_mic(args, caption_display=None, stop_event=None):
                       f"(host API: {sd.query_hostapis(_dev['hostapi'])['name']}, "
                       f"{_dev['default_samplerate']:.0f}Hz)", stream=sys.stderr)
             LINES.row("✓ Ready — speak now.", stream=sys.stderr)
-            LINES.row(f"Listening ({args.language} -> {args.target_language}). "
+            LINES.row(
+                f"Listening ({args.language} -> {args.target_language or 'no translation'}). "
                       "Ctrl-C to stop.")
             hb_task = asyncio.ensure_future(_heartbeat())
             if stop_event is not None:
@@ -728,8 +749,11 @@ def _print_banner(args, src_config, tgt_config) -> None:
     if args.backend == "mlx-qwen3-asr":
         lines.append(f"ASR model: {args.mlx_qwen3_asr_model}")
     lines.append("ASR finalize: streaming only (this base has no two-pass re-decode)")
-    mt_mode = "simultaneous" if args.simultaneous else "serial"
-    lines.append(f"MT: {args.mlx_llm_mt_model} \u00b7 {mt_mode}")
+    if args.target_language:
+        mt_mode = "simultaneous" if args.simultaneous else "serial"
+        lines.append(f"MT: {args.mlx_llm_mt_model} \u00b7 {mt_mode}")
+    else:
+        lines.append("MT: off (no --target-language: transcription only)")
     if args.simultaneous:
         lines.append(f"Simul commit policy: {args.simul_commit} \u00b7 frontier: {args.simul_frontier}")
 
@@ -788,7 +812,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--audio", help="audio file path (--source file)")
     p.add_argument("--source", choices=["mic", "file"], default="file")
     p.add_argument("--language", default="zh", help="ASR source language (default zh)")
-    p.add_argument("--target-language", default="en", help="MT target language (default en)")
+    p.add_argument(
+        "--target-language",
+        default="",
+        help="MT target language. Empty (the default) means transcription only.",
+    )
     p.add_argument("--backend",
                    choices=_backend_choices(),
                    default="nemotron-mlx-asr",
