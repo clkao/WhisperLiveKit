@@ -8,9 +8,10 @@ Three seams are covered here, all without loading a model or touching audio:
     overlay owns a ``CaptionDisplay``; it renders ``DisplayState`` and holds no
     display policy of its own);
   - the terminal view: the same model one screen down, printing
-    ``overlay.layout()``'s rows with the model's own styles as markers, and the
-    one-terminal line discipline that keeps those rows off the ``--mem``
-    readout's line.
+    ``overlay.layout()``'s rows with the model's own styles as markers;
+  - the two readout seams: the recognition-lag figure (``FeedClock`` fed the
+    audio position and the commit's text end) and the pinned line discipline
+    that keeps the readout on a reserved row without a terminal to draw on.
 
 The terminal has no other source for a caption row — the FrontData snapshot path
 is gone from the driver — so these tests are also the record that the display
@@ -336,28 +337,149 @@ def test_a_final_only_commit_carries_the_recognition_lag():
     assert "lag 2.00s" in stats.line()
 
 
-def test_a_caption_row_never_occupies_the_status_readout_line():
-    """The ``--mem`` readout and a caption row share one terminal, so the readout
-    erases its own row before drawing and a row erases it before printing: the
-    readout's text is never left under a caption, and a caption always starts at
-    column 0 on a line of its own."""
+# ---------------------------------------------------------------------------
+# The pinned readout
+# ---------------------------------------------------------------------------
+
+class _Tty(io.StringIO):
+    """A stream that claims to be a terminal; every write stays readable."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def _pinned_lines(rows: int = 24):
+    """A line discipline on two fake terminals, with the size under test control."""
     driver = _driver()
-    out, status_out = io.StringIO(), io.StringIO()
-    lines = driver.TerminalLines(out=out, status_out=status_out)
+    out, status_out = _Tty(), _Tty()
+    size = [80, rows]
+    lines = driver.TerminalLines(out=out, status_out=status_out, clock=_Clock(),
+                                 size=lambda: tuple(size))
+    lines.begin()
+    return lines, out, status_out, size
 
-    lines.status("MLX active 1.00G")
-    assert status_out.getvalue() == "\r\033[KMLX active 1.00G"
 
+def test_the_readout_is_pinned_to_the_last_row():
+    """Rows 1..rows-1 are the transcript's scroll region; the readout is drawn
+    on the reserved last row under cursor save/restore, so the transcript's own
+    cursor is where it was."""
+    lines, _out, status_out, _size = _pinned_lines(rows=24)
+    try:
+        assert status_out.getvalue().count("\033[1;23r") == 1
+        # the transcript begins at the bottom of its region
+        assert status_out.getvalue().count("\033[23;1H") == 1
+
+        lines.status("lag 0.42s · mt 0.31s")
+        written = status_out.getvalue()
+        assert written.count("\033[s") == 1
+        assert written.count("\033[u") == 1
+        assert "\033[24;1H\033[Klag 0.42s · mt 0.31s" in written
+    finally:
+        lines.end()
+
+
+def test_a_caption_row_scrolls_the_transcript_and_not_the_readout():
+    """A row is a plain terminated line: no carriage return, no erase, and no
+    write to the readout's stream — the scroll region is what keeps the two
+    apart."""
+    lines, out, status_out, _size = _pinned_lines(rows=24)
+    try:
+        before = status_out.getvalue()
+        lines.row("[en] Today we discuss laser.")
+        lines.row("[en] And more.")
+        assert out.getvalue() == "[en] Today we discuss laser.\n[en] And more.\n"
+        assert "\r" not in out.getvalue() and "\033" not in out.getvalue()
+        assert status_out.getvalue() == before
+    finally:
+        lines.end()
+
+
+def test_leaving_the_session_restores_the_scroll_region():
+    lines, _out, status_out, _size = _pinned_lines(rows=24)
+    lines.status("lag 0.42s")
+    lines.end()
+    written = status_out.getvalue()
+    assert written.count("\033[r") == 1
+    assert written.endswith("\033[r\n")  # cursor left on a fresh line
+    lines.end()  # idempotent
+    assert status_out.getvalue().count("\033[r") == 1
+
+
+def test_a_readout_wider_than_the_terminal_is_cut_to_the_row():
+    """A wrapped readout at the reserved row would scroll the whole screen,
+    transcript included, so it is cut to the terminal's width instead."""
+    driver = _driver()
+    out, status_out = _Tty(), _Tty()
+    lines = driver.TerminalLines(out=out, status_out=status_out, clock=_Clock(),
+                                 size=lambda: (20, 24))
+    lines.begin()
+    try:
+        lines.status("MLX active 1.01G cache 0.75G peak 1.56G · lag 0.96s · commit 1")
+        # 20 columns: 19 characters, never a wrap at the last column
+        assert "\033[24;1H\033[KMLX active 1.01G ca\033[u" in status_out.getvalue()
+    finally:
+        lines.end()
+
+
+def test_a_resize_repins_the_region_for_the_new_height():
+    lines, _out, status_out, size = _pinned_lines(rows=24)
+    try:
+        size[1] = 40
+        lines.on_resize()  # what SIGWINCH sets
+        lines.status("lag 0.42s")
+        written = status_out.getvalue()
+        assert written.count("\033[1;39r") == 1
+        assert "\033[40;1H\033[Klag 0.42s" in written
+    finally:
+        lines.end()
+
+
+def test_a_resize_to_an_unusable_size_falls_back_to_plain_lines():
+    """A height that cannot hold a reserved row (or cannot be read) degrades to
+    the non-terminal path rather than drawing at a row that is not there."""
+    lines, out, status_out, size = _pinned_lines(rows=24)
+    size[1] = 1
+    lines.on_resize()
+    lines.status("lag 0.42s")
+    written = status_out.getvalue()
+    assert written.count("\033[r") == 1
+    assert written.endswith("lag 0.42s\n")
     lines.row("[en] Today.")
-    # the readout's row is erased and left behind: the caption is on the next one
-    assert status_out.getvalue() == "\r\033[KMLX active 1.00G\r\033[K\n"
+    lines.end()
+    assert status_out.getvalue() == written  # no further escape, no clear
     assert out.getvalue() == "[en] Today.\n"
 
-    # the readout erases its own row before the next draw (no stale tail)
-    lines.status("MLX active 0.50G")
-    assert status_out.getvalue().endswith("\r\033[KMLX active 0.50G")
+
+def test_the_readout_is_a_plain_line_when_output_is_not_a_terminal():
+    """Piped, redirected or a test's StringIO: not one escape sequence, and the
+    readout is an ordinary line."""
+    driver = _driver()
+    out, status_out = io.StringIO(), io.StringIO()
+    lines = driver.TerminalLines(out=out, status_out=status_out, clock=_Clock())
+    lines.begin()
+    lines.status("lag 0.42s · mt 0.31s")
+    lines.row("[en] Today.")
     lines.clear_status()
-    assert status_out.getvalue().endswith("\r\033[K")
+    lines.end()
+    assert status_out.getvalue() == "lag 0.42s · mt 0.31s\n"
+    assert out.getvalue() == "[en] Today.\n"
+    assert "\033" not in status_out.getvalue() + out.getvalue()
+
+
+def test_a_plain_readout_is_written_at_most_every_five_seconds():
+    driver = _driver()
+    clock = _Clock()
+    out, status_out = io.StringIO(), io.StringIO()
+    lines = driver.TerminalLines(out=out, status_out=status_out, clock=clock)
+    lines.status("lag 0.10s")
+    clock.advance(1.0)
+    lines.status("lag 0.20s")
+    clock.advance(3.9)
+    lines.status("lag 0.30s")
+    assert status_out.getvalue() == "lag 0.10s\n"
+    clock.advance(0.1)
+    lines.status("lag 0.40s")
+    assert status_out.getvalue() == "lag 0.10s\nlag 0.40s\n"
 
 
 def test_the_mic_stop_bridge_polls_the_event_on_the_loop_thread():

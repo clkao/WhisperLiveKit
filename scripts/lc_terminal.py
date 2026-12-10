@@ -37,8 +37,11 @@ snapshot's lines or translations, so a row it prints is evidence that the
 caption event stream carried it.
 
 Either way the terminal rows and the ``--mem`` readout share one terminal, so
-both go through one line discipline (``TerminalLines``): rows are written at
-column 0 on lines of their own, and the readout erases its own line.
+both go through one line discipline (``TerminalLines``): on a terminal the last
+row is reserved for the readout by a scroll region and the transcript prints
+inside the region above it, so a caption row never scrolls the readout away;
+when the output is not a terminal, no escape is written at all and the readout
+becomes an occasional plain line.
 
 The overlay path is the production target:
 
@@ -62,6 +65,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import signal
 import sys
 import threading
@@ -190,64 +194,244 @@ def _make_engine_kwargs(args) -> dict:
 # Sinks (terminal print + overlay)
 # ---------------------------------------------------------------------------
 
-# Erase the current row and return the cursor to column 0.
-_ERASE_LINE = "\r\033[K"
+# The readout's place on a terminal: the reserved last row. These are the only
+# sequences the driver writes, and none of them is written when the output is
+# not a terminal.
+_SAVE_CURSOR = "\033[s"
+_RESTORE_CURSOR = "\033[u"
+_ERASE_ROW = "\033[K"
+_RESET_SCROLL_REGION = "\033[r"
+
+# How often the readout may be printed when the output is not a terminal: a log
+# gets an occasional plain line, not one per frame.
+PLAIN_STATUS_INTERVAL_S = 5.0
+
+
+def _cursor_to(row: int) -> str:
+    return f"\033[{row};1H"
+
+
+def _scroll_region(rows: int) -> str:
+    """Rows 1..rows-1 — everything but the last row, which the readout owns."""
+    return f"\033[1;{rows - 1}r"
+
+
+def _isatty(stream) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
 
 
 class TerminalLines:
-    """The driver's terminal-line discipline: two writers, never one line.
+    """The driver's terminal-line discipline: transcript rows and one readout.
 
-    Two producers write to the same terminal and used to share a physical line:
-    the ``--mem`` readout drew with ``\\r`` and no erase (leaving the cursor
-    mid-row) and the caption print began with no newline, so ``[en] ...`` landed
-    on top of the readout. This owns the lock and the escape sequence.
+    The readout used to be drawn with ``\\r`` on stderr, which put it wherever
+    the cursor happened to be and let the next caption row scroll it away — the
+    flashing line. It is pinned instead: on a terminal the last row is reserved
+    with a scroll region (``ESC[1;{rows-1}r``) and the transcript prints inside
+    the region, so a caption row scrolls the transcript and never the readout;
+    the readout is drawn on the reserved row under cursor save/restore
+    (``ESC[s``/``ESC[u``), so the transcript's own cursor is untouched. Nothing
+    is redrawn wholesale and no alternate screen is entered: every caption row
+    stays in scrollback.
 
-    ``row()`` writes an append-only row at column 0 and terminates it, so the
-    cursor always ends on a fresh line; a readout that is on screen is erased
-    first, with a newline, so caption text never reuses the readout's row.
-    ``status()`` erases its own row before drawing — a shorter readout must not
-    leave the tail of a longer one — and leaves the cursor on it, where the next
-    ``row()`` erases it. The pad-to-120 hack the readout needed is gone:
-    ``\\r\\033[K`` clears whatever was there.
+    When either stream is not a terminal (piped, redirected, a test's
+    ``StringIO``) not one escape sequence is written, and the readout becomes an
+    ordinary line at most once per ``PLAIN_STATUS_INTERVAL_S`` so a log stays
+    readable.
+
+    ``begin``/``end`` bracket a session: ``end`` — the driver's ``finally``, so
+    Ctrl-C included — clears the readout, restores the whole scroll region and
+    leaves the cursor on a fresh line.
     """
 
-    def __init__(self, out=None, status_out=None) -> None:
+    def __init__(self, out=None, status_out=None, clock=None, size=None) -> None:
         # Streams are resolved on write, not captured here: a test that swaps
         # ``sys.stdout`` after this object exists still reaches the right one.
         self._out = out
         self._status_out = status_out
+        self._clock = clock if clock is not None else time.monotonic
+        # ``size`` answers (columns, rows); None asks the streams' own terminal.
+        # Injected by tests, which have no terminal to ask.
+        self._size = size
         self._lock = threading.Lock()
-        self._status_drawn = False
+        self._pinned = False
+        self._rows = 0
+        self._columns = 0
+        self._status_text = ""
+        self._last_plain_status = float("-inf")
+        self._resize_pending = False
+        self._prev_winch = None
+        self._winch_watched = False
 
-    def row(self, text: str, stream=None) -> None:
-        """Write one row (a caption line or a notice) on a line of its own."""
+    # ---- session ----
+    def begin(self) -> None:
+        """Take the last row for the readout, or stay out of the way entirely."""
         with self._lock:
-            if self._status_drawn:
+            if not self._on_one_terminal():
+                return
+            size = self._terminal_size()
+            if size is None:
+                return
+            self._columns, rows = size
+            self._pin(rows)
+            self._install_resize_watch()
+
+    def end(self) -> None:
+        """Give the terminal back: clear the readout, restore the whole scroll
+        region, leave the cursor on a fresh line. Safe to call twice."""
+        with self._lock:
+            if self._pinned:
                 status_out = self._status_stream()
-                status_out.write(_ERASE_LINE + "\n")
+                status_out.write(_SAVE_CURSOR + _cursor_to(self._rows) + _ERASE_ROW
+                                 + _RESTORE_CURSOR + _RESET_SCROLL_REGION + "\n")
                 status_out.flush()
-                self._status_drawn = False
+                self._pinned = False
+        self._uninstall_resize_watch()
+
+    # ---- the two writers ----
+    def row(self, text: str, stream=None) -> None:
+        """Write one row (a caption line or a notice) inside the transcript region.
+
+        No carriage return and no erase: within the scroll region a terminating
+        newline scrolls the transcript, never the reserved readout row."""
+        with self._lock:
+            self._check_resize()
             out = stream if stream is not None else (self._out or sys.stdout)
             out.write(text.rstrip("\n") + "\n")
             out.flush()
 
     def status(self, text: str) -> None:
-        """Redraw the in-place readout on its own row."""
+        """Draw the readout on the reserved row, or print it as a plain line."""
         with self._lock:
-            status_out = self._status_stream()
-            status_out.write(_ERASE_LINE + text)
-            status_out.flush()
-            self._status_drawn = True
+            self._status_text = text
+            self._check_resize()
+            if self._pinned:
+                self._draw_pinned(text)
+            else:
+                self._draw_plain(text)
 
     def clear_status(self) -> None:
-        """Erase the readout (no redraw). Safe when nothing was drawn."""
+        """Clear the reserved row without redrawing. A plain run has nothing to
+        clear: its readout lines are ordinary lines."""
         with self._lock:
-            if not self._status_drawn:
+            if not self._pinned:
                 return
             status_out = self._status_stream()
-            status_out.write(_ERASE_LINE)
+            status_out.write(_SAVE_CURSOR + _cursor_to(self._rows) + _ERASE_ROW
+                             + _RESTORE_CURSOR)
             status_out.flush()
-            self._status_drawn = False
+
+    # ---- the terminal's own state ----
+    def on_resize(self, *_args) -> None:
+        """SIGWINCH: flag the resize and let the next draw re-read the size.
+
+        A handler that wrote to the stream would interleave with whatever the
+        main thread was writing; the flag is all this sets."""
+        self._resize_pending = True
+
+    def _check_resize(self) -> None:
+        """Re-pin at the new size after a resize; a size that cannot hold the
+        readout falls back to plain output."""
+        if not self._resize_pending:
+            return
+        self._resize_pending = False
+        if not self._pinned:
+            return  # plain output does not depend on the size
+        size = self._terminal_size()
+        if size is None:
+            self._unpin()
+            return
+        self._columns, rows = size
+        if rows != self._rows:
+            self._pin(rows)
+
+    def _pin(self, rows: int) -> None:
+        """Confine the transcript to rows 1..rows-1 and sit at the region's bottom."""
+        self._pinned = True
+        self._rows = rows
+        status_out = self._status_stream()
+        status_out.write(_scroll_region(rows) + _cursor_to(rows - 1))
+        status_out.flush()
+
+    def _unpin(self) -> None:
+        """Fall back to plain output: reset the region, then write no escapes."""
+        status_out = self._status_stream()
+        status_out.write(_RESET_SCROLL_REGION)
+        status_out.flush()
+        self._pinned = False
+
+    def _draw_pinned(self, text: str) -> None:
+        # A readout wider than the terminal would wrap at the reserved last row
+        # and scroll the whole screen, transcript included: cut it to the row.
+        if self._columns > 0:
+            text = text[: max(1, self._columns - 1)]
+        status_out = self._status_stream()
+        status_out.write(_SAVE_CURSOR + _cursor_to(self._rows) + _ERASE_ROW + text
+                         + _RESTORE_CURSOR)
+        status_out.flush()
+
+    def _draw_plain(self, text: str) -> None:
+        now = self._clock()
+        if now - self._last_plain_status < PLAIN_STATUS_INTERVAL_S:
+            return
+        self._last_plain_status = now
+        status_out = self._status_stream()
+        status_out.write(text.rstrip("\n") + "\n")
+        status_out.flush()
+
+    def _on_one_terminal(self) -> bool:
+        """Both streams on one terminal: the scroll region is terminal-wide
+        state, so reserving a row only means anything when the transcript is on
+        that same terminal."""
+        return _isatty(self._out if self._out is not None else sys.stdout) and _isatty(
+            self._status_stream())
+
+    def _terminal_size(self):
+        """``(columns, rows)`` the terminal offers, or None if it cannot be used."""
+        if self._size is not None:
+            try:
+                columns, rows = self._size()
+            except (TypeError, ValueError, IndexError, OSError):
+                return None
+            columns, rows = int(columns), int(rows)
+            return (columns, rows) if rows >= 2 and columns >= 1 else None
+        stream = self._status_stream()
+        try:
+            size = os.get_terminal_size(stream.fileno())
+            columns, rows = size.columns, size.lines
+        except (OSError, ValueError, AttributeError):
+            columns = rows = 0
+        if rows < 2 or columns < 1:
+            # A pty with no window size of its own — a captured pty, e.g. under
+            # ``script`` with its own output redirected — reports 0x0. That is an
+            # unknown size, not an unusable one, so the standard default fills in
+            # rather than dropping the pinned row.
+            fallback = shutil.get_terminal_size((80, 24))
+            rows = fallback.lines if rows < 2 else rows
+            columns = fallback.columns if columns < 1 else columns
+        return (columns, rows) if rows >= 2 and columns >= 1 else None
+
+    def _install_resize_watch(self) -> None:
+        if not hasattr(signal, "SIGWINCH"):
+            return
+        try:
+            self._prev_winch = signal.signal(signal.SIGWINCH, self.on_resize)
+            self._winch_watched = True
+        except (ValueError, OSError):
+            self._winch_watched = False  # not this thread's signal to own
+
+    def _uninstall_resize_watch(self) -> None:
+        if not self._winch_watched:
+            return
+        self._winch_watched = False
+        if self._prev_winch is None:
+            return  # the previous handler was not installed from Python
+        try:
+            signal.signal(signal.SIGWINCH, self._prev_winch)
+        except (ValueError, OSError):
+            pass
 
     def _status_stream(self):
         return self._status_out or sys.stderr
@@ -308,8 +492,8 @@ class StatsTracker:
     """Live status line on stderr: recognition lag, MT latency EWMA, MLX memory,
     commit/emit counts.
 
-    Prints one readout per second in place, through the terminal's line
-    discipline (``TerminalLines.status``) so it never shares a line with a
+    Prints one readout per second through the terminal's line discipline
+    (``TerminalLines.status``) so it is pinned instead of sharing a line with a
     caption row. Enabled by ``--stats`` or ``--mem``; off by default (no output,
     no thread).
 
@@ -951,7 +1135,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stats", action="store_true",
                    help="print a live status line to stderr: recognition lag "
                         "(end of speech -> final text), MT latency (commit -> first "
-                        "target text), MLX memory and commit/emit counts. The lag "
+                        "target text), MLX memory and commit/emit counts. On a "
+                        "terminal the line is pinned to the bottom row; when output "
+                        "is redirected it is a plain line at most every 5s. The lag "
                         "reads 'n/a' when the feed is not real-time paced.")
     p.add_argument("--mem", action="store_true",
                    help="alias for --stats (MLX memory readout + latency EWMA)")
@@ -1043,6 +1229,10 @@ def main() -> None:
     stats = None
     if show_stats:
         stats = StatsTracker(feed=feed)
+        # Pin the readout to the terminal's last row for the whole session; the
+        # ``finally`` below restores the scroll region on every exit, Ctrl-C
+        # included.
+        LINES.begin()
         stats.start()
 
     try:
@@ -1074,9 +1264,11 @@ def main() -> None:
             try:
                 asyncio.run(_run_source(args, view, stop_event, feed))
             except KeyboardInterrupt:
-                # Second Ctrl-C: leave rather than wait for the drain again.
+                # Second Ctrl-C: leave rather than wait for the drain again, but
+                # give the terminal its scroll region back first.
                 if stats is not None:
                     stats.erase_line()
+                LINES.end()
                 os._exit(130)
             finally:
                 signal.signal(signal.SIGINT, _prev)
@@ -1137,6 +1329,7 @@ def main() -> None:
                 session_done.wait(timeout=15)
                 t.join(timeout=5)
                 if t.is_alive():
+                    LINES.end()  # give the terminal its last row back before leaving
                     os._exit(0)
             finally:
                 terminal_view.stop()
@@ -1145,6 +1338,7 @@ def main() -> None:
     finally:
         if stats is not None:
             stats.stop()
+        LINES.end()
 
 
 if __name__ == "__main__":
