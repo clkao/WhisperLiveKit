@@ -144,22 +144,29 @@ def _make_engine_kwargs(args) -> dict:
         "pcm_input": True,
         "backend": args.backend,
         "target_language": args.target_language,
-        "translation_backend": "mlx-llm-mt",
-        "mlx_llm_mt_model": args.mlx_llm_mt_model,
         # WLK defaults to 5s pause-segmentation (too long — utterances merge into
         # one growing line). The VAD fires short silence events (0.1-0.3s), so the
         # threshold must be low to split at natural speech pauses.
         "pause_segmentation_seconds": float(os.environ.get("LC_PAUSE", "0.35")),
-        "mlx_llm_mt_simul_soft_max_s": float(os.environ.get("LC_SOFT_MAX", "4.0")),
-        "mlx_llm_mt_simul_hard_max_s": float(os.environ.get("LC_HARD_MAX", "20.0")),
-        # Simultaneous MT: AlignAtt commit policy over the calibrated heads.
-        "mlx_llm_mt_simultaneous": bool(args.simultaneous),
-        "mlx_llm_mt_simul_commit": args.simul_commit,
-        "mlx_llm_mt_simul_frontier": args.simul_frontier,
-        "mlx_llm_mt_simul_hold_back_s": args.simul_hold_back,
         # Single-presenter use case: no speaker diarization, so no [S1] markers.
         "diarization": False,
     }
+    # An empty --target-language means transcription only. The engine already
+    # builds no translator when target_language is empty, so these keys are a
+    # statement of intent rather than a guard: withholding them keeps the config
+    # from naming an MT model the run will not use.
+    if args.target_language:
+        kw.update({
+            "translation_backend": "mlx-llm-mt",
+            "mlx_llm_mt_model": args.mlx_llm_mt_model,
+            "mlx_llm_mt_simul_soft_max_s": float(os.environ.get("LC_SOFT_MAX", "4.0")),
+            "mlx_llm_mt_simul_hard_max_s": float(os.environ.get("LC_HARD_MAX", "20.0")),
+            # Simultaneous MT: AlignAtt commit policy over the calibrated heads.
+            "mlx_llm_mt_simultaneous": bool(args.simultaneous),
+            "mlx_llm_mt_simul_commit": args.simul_commit,
+            "mlx_llm_mt_simul_frontier": args.simul_frontier,
+            "mlx_llm_mt_simul_hold_back_s": args.simul_hold_back,
+        })
     # ASR model selection is per backend and each backend's id is its own config
     # field, so only the selected backend's key is passed: an unknown key fails
     # inside WhisperLiveKitConfig.
@@ -739,8 +746,11 @@ def _print_banner(args, src_config, tgt_config) -> None:
     if args.backend == "mlx-qwen3-asr":
         lines.append(f"ASR model: {args.mlx_qwen3_asr_model}")
     lines.append("ASR finalize: streaming only (this base has no two-pass re-decode)")
-    mt_mode = "simultaneous" if args.simultaneous else "serial"
-    lines.append(f"MT: {args.mlx_llm_mt_model} \u00b7 {mt_mode}")
+    if args.target_language:
+        mt_mode = "simultaneous" if args.simultaneous else "serial"
+        lines.append(f"MT: {args.mlx_llm_mt_model} \u00b7 {mt_mode}")
+    else:
+        lines.append("MT: off (no --target-language given: transcription only)")
     if args.simultaneous:
         lines.append(f"Simul commit policy: {args.simul_commit} \u00b7 frontier: {args.simul_frontier}")
 
