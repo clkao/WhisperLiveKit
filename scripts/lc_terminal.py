@@ -372,8 +372,8 @@ class TerminalView:
     partitioning, monotonic source) and prints ``overlay.layout()``'s four parts
     as append-only rows, because a terminal scrollback cannot rewrite a line:
 
-      history  committed source lines       -> ``[zh] <line>``
-      source   the live ASR partial         -> ``[zh*] <partial>``
+      history  committed source lines       -> ``[<src>] <line>``
+      source   the live ASR partial         -> ``[<src>*] <partial>``
       prev     the previous target line     -> marked runs
       current  the active target line       -> marked runs
 
@@ -393,8 +393,11 @@ class TerminalView:
     FRAME_SEC = 0.1
 
     def __init__(self, lines=None, stats=None, opencc_conv=None,
-                 target_opencc=None, hold_sec=3.5, clock=None):
+                 target_opencc=None, hold_sec=3.5, clock=None, source_lang="zh"):
         self._lines = lines if lines is not None else LINES
+        # Row tag for the source column. The configured source language, not a
+        # literal: a run with --language en printed every line as "[zh]".
+        self._source_lang = source_lang or "auto"
         self._stats = stats
         self._opencc = opencc_conv
         self._target_opencc = target_opencc
@@ -499,9 +502,9 @@ class TerminalView:
     def _print_frame(self, frame) -> None:
         """Print the rows this frame changed, oldest first (caller holds the lock)."""
         for line in frame.history[self._printed_history:]:
-            self._lines.row(f"[zh] {line}")
+            self._lines.row(f"[{self._source_lang}] {line}")
         self._printed_history = len(frame.history)
-        source = f"[zh*] {frame.source}" if frame.source else ""
+        source = f"[{self._source_lang}*] {frame.source}" if frame.source else ""
         if source != self._printed_source:
             if source:
                 self._lines.row(source)
@@ -966,7 +969,7 @@ def main() -> None:
                 LINES.row("stopping…", stream=sys.stderr)
                 stop_event.set()
 
-            view = TerminalView(stats=stats, opencc_conv=opencc_conv,
+            view = TerminalView(stats=stats, opencc_conv=opencc_conv, source_lang=args.language,
                                 target_opencc=target_opencc,
                                 hold_sec=args.overlay_hold)
             _prev = signal.signal(signal.SIGINT, on_sigint)
@@ -991,7 +994,7 @@ def main() -> None:
         from whisperlivekit.overlay import OverlayRenderer
         renderer = OverlayRenderer(overlay_mode=args.overlay_mode,
                                    hold_sec=args.overlay_hold)
-        terminal_view = TerminalView(stats=stats, opencc_conv=opencc_conv,
+        terminal_view = TerminalView(stats=stats, opencc_conv=opencc_conv, source_lang=args.language,
                                      target_opencc=target_opencc,
                                      hold_sec=args.overlay_hold)
         caption_display = _EventFanOut(
