@@ -229,3 +229,31 @@ def test_fragment_guard_exempts_text_mode_and_uncursed_time(tmp_path):
     bc = _make_simul(tmp_path, frontier_mode="time")
     assert bc.audio_position is None
     assert bc._accessible_gate_open("今") is True  # no cursor yet: not gated
+
+
+def test_drain_release_marker_reaches_the_loop_as_itself():
+    """The end-of-feed poke must not ride inside a batched token list.
+
+    ``get_all_from_queue`` coalesces queued token items into one list, and the
+    translation loop hands a list to ``insert_tokens``. A DRAIN_RELEASE queued
+    next to tokens would be swallowed that way, so the marker returns on its
+    own — both when it leads the queue and when it follows a batch.
+    """
+    import asyncio
+
+    from whisperlivekit.processing_queue import DRAIN_RELEASE, get_all_from_queue
+
+    async def drive():
+        queue = asyncio.Queue()
+        queue.put_nowait(DRAIN_RELEASE)
+        first = await get_all_from_queue(queue)
+        queue.put_nowait("token")
+        queue.put_nowait(DRAIN_RELEASE)
+        batch = await get_all_from_queue(queue)
+        second = await get_all_from_queue(queue)
+        return first, batch, second
+
+    first, batch, second = asyncio.run(drive())
+    assert first is DRAIN_RELEASE
+    assert batch == ["token"], "the marker was batched into the token list"
+    assert second is DRAIN_RELEASE
