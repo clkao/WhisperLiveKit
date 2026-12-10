@@ -9,6 +9,11 @@ logger = logging.getLogger(__name__)
 
 FUNASR_LANGUAGES = frozenset({"auto", "zh", "yue", "en", "ja", "ko"})
 
+# Backends with one streaming policy: both are transcribed by repeated
+# whole-window decodes that LocalAgreement commits, and neither has a
+# SimulStreaming decoder to drive.
+LOCAL_AGREEMENT_ONLY_BACKENDS = frozenset({"funasr", "cohere-mlx"})
+
 # The MT backends ``TranscriptionEngine`` routes to a path of their own: alignatt
 # over its sidecar, mlx-llm-mt and its hunyuan-mlx alias in process, nllb in
 # process through nllw. Any other name falls through to the nllb branch, so it is
@@ -228,6 +233,8 @@ class WhisperLiveKitConfig:
     # Nemotron MLX ASR backend (FastConformer-RNNT transducer via mlx-audio)
     nemotron_mlx_asr_model: str = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
     nemotron_mlx_asr_att_context: list = field(default_factory=lambda: [56, 6])
+    # Cohere Transcribe 2 backend (encoder-decoder via mlx-audio; word timestamps)
+    cohere_mlx_model: str = "mlx-community/cohere-transcribe-2.0-nano-8bit"
     # tcp://HOST:PORT for the Wyoming speech-to-text listener; None disables it.
     wyoming_uri: Optional[str] = None
     # Share of max_concurrent_sessions one peer address may hold; 0 disables.
@@ -328,16 +335,20 @@ class WhisperLiveKitConfig:
                     "canary_lid_min_conf must be between 0 and 1."
                 )
 
+        if self.backend in LOCAL_AGREEMENT_ONLY_BACKENDS:
+            if self.backend_policy == "simulstreaming":
+                logger.warning(
+                    "%s requires LocalAgreement; using backend_policy=localagreement.",
+                    self.backend,
+                )
+                self.backend_policy = "localagreement"
+            elif self.backend_policy != "localagreement":
+                raise ValueError(
+                    f"{self.backend} requires the LocalAgreement backend policy."
+                )
+
         if self.backend != "funasr":
             return
-
-        if self.backend_policy == "simulstreaming":
-            logger.warning(
-                "FunASR requires LocalAgreement; using backend_policy=localagreement."
-            )
-            self.backend_policy = "localagreement"
-        elif self.backend_policy != "localagreement":
-            raise ValueError("FunASR requires the LocalAgreement backend policy.")
 
         if self.lan not in FUNASR_LANGUAGES:
             supported = ", ".join(sorted(FUNASR_LANGUAGES))

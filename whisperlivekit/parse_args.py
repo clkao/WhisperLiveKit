@@ -271,8 +271,8 @@ def build_parser():
         "--backend",
         type=str,
         default="auto",
-        choices=["auto", "mlx-whisper", "faster-whisper", "whisper", "openai-api", "funasr", "voxtral", "voxtral-mlx", "nemotron-mlx-asr", "qwen3-vllm", "qwen3-vllm-metal", "qwen3-streaming", "mlx-qwen3-asr", "canary"],
-        help="Select the ASR backend implementation. Use 'funasr' for SenseVoiceSmall through LocalAgreement (zh/yue/en/ja/ko or auto). Use 'qwen3-vllm' for Qwen3-ASR through in-process vLLM with ForcedAligner on GPU. Use 'qwen3-vllm-metal' for Qwen3-ASR through vllm-metal in-process STT on Apple Silicon. Use 'qwen3-streaming' for Qwen3-ASR through plain HF Transformers with a bounded-recompute audio cache (CUDA/MPS/CPU, no vLLM; requires an explicit --language). Use 'canary' for NVIDIA Canary through NeMo on CUDA or CPU with LocalAgreement.",
+        choices=["auto", "mlx-whisper", "faster-whisper", "whisper", "openai-api", "funasr", "voxtral", "voxtral-mlx", "nemotron-mlx-asr", "cohere-mlx", "qwen3-vllm", "qwen3-vllm-metal", "qwen3-streaming", "mlx-qwen3-asr", "canary"],
+        help="Select the ASR backend implementation. Use 'funasr' for SenseVoiceSmall through LocalAgreement (zh/yue/en/ja/ko or auto). Use 'cohere-mlx' for Cohere Transcribe 2 on MLX through LocalAgreement with word timestamps (14 languages, 'zh' is Simplified). Use 'qwen3-vllm' for Qwen3-ASR through in-process vLLM with ForcedAligner on GPU. Use 'qwen3-vllm-metal' for Qwen3-ASR through vllm-metal in-process STT on Apple Silicon. Use 'qwen3-streaming' for Qwen3-ASR through plain HF Transformers with a bounded-recompute audio cache (CUDA/MPS/CPU, no vLLM; requires an explicit --language). Use 'canary' for NVIDIA Canary through NeMo on CUDA or CPU with LocalAgreement.",
     )
     parser.add_argument(
         "--no-vac",
@@ -966,6 +966,19 @@ def build_parser():
         dest="nemotron_mlx_asr_att_context",
         help="Encoder attention context [left, right] in subsampled frames. "
              "Default 56 6 (left cache, right+1 feed chunk).",
+    )
+
+    # Cohere Transcribe 2 backend arguments
+    cohere_group = parser.add_argument_group(
+        "Cohere Transcribe 2 arguments (only used with --backend cohere-mlx)"
+    )
+    cohere_group.add_argument(
+        "--cohere-mlx-model",
+        type=str,
+        default="mlx-community/cohere-transcribe-2.0-nano-8bit",
+        dest="cohere_mlx_model",
+        help="Cohere Transcribe 2 model id (mlx-audio MLX weights or a local "
+             "path). Default mlx-community/cohere-transcribe-2.0-nano-8bit.",
     )
 
     parser.add_argument(

@@ -299,6 +299,10 @@ class TranscriptionEngine:
                     "confidence_validation": config.confidence_validation,
                     "buffer_trimming_sec": config.buffer_trimming_sec,
                 }
+                if config.backend == "cohere-mlx":
+                    # The backend's model id is its own config field and only its
+                    # own call carries it, as the nemotron backend's does.
+                    whisperstreaming_params["cohere_mlx_model"] = config.cohere_mlx_model
 
                 self.asr = backend_factory(
                     backend=config.backend,

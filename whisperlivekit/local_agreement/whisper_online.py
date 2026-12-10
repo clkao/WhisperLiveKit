@@ -85,8 +85,25 @@ def backend_factory(
             confidence_validation,
             warmup_file=None,
             min_chunk_size=None,
+            cohere_mlx_model="mlx-community/cohere-transcribe-2.0-nano-8bit",
             **_unused_kwargs,
         ):
+    if backend == "cohere-mlx":
+        from whisperlivekit.asr_cohere_mlx import CohereMLXASR
+
+        t = time.time()
+        logger.info("Loading %s for Cohere Transcribe 2 (MLX)...", cohere_mlx_model)
+        asr = CohereMLXASR(lan=lan, model_id=cohere_mlx_model)
+        tokenizer = create_tokenizer(lan) if buffer_trimming == "sentence" else None
+        warmup_asr(asr, warmup_file)
+        asr.confidence_validation = confidence_validation
+        asr.tokenizer = tokenizer
+        asr.buffer_trimming = buffer_trimming
+        asr.buffer_trimming_sec = buffer_trimming_sec
+        asr.backend_choice = "cohere-mlx"
+        logger.info("done. It took %.2f seconds.", time.time() - t)
+        return asr
+
     if backend == "funasr":
         from whisperlivekit.config import FUNASR_LANGUAGES
         from whisperlivekit.funasr_backend import FunASRASR
