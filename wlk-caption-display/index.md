@@ -16,6 +16,20 @@ gates:
                 id: briefing:5m8t81vcnbbvafnjz2mehdjc:validation:attempt-1:revision-1
                 digest: sha256:d17beac9a0a213cef8ca7aba24780f8e0a3980771f46f0a84c4e52eeee34a313
                 room-ref: '@review/validation/briefing-1'
+              resolution:
+                type: Resolution
+                id: resolution:spacedock:5m8t81vcnbbvafnjz2mehdjc:validation:1
+                briefing: briefing:5m8t81vcnbbvafnjz2mehdjc:validation:attempt-1:revision-1
+                by: agent:first-officer
+                at: "2026-12-14T06:07:45.673875Z"
+                decision: approve
+                reason: 'fresh validator re-run 2026-12-14 on branch wlk/caption-display-prb @ d6def32: 66 tests pass (test_caption_display + test_overlay_replay), AC-1 replay byte-identical across two runs (md5 a7ed5390c6a2c27a03c8331926f823ce), AC-4 parity vs main: 8 failed/420 passed/13 skipped with the failing-ID set identical to main''s. Merged into local main by fast-forward; local main tree b504bea == the proven tree. Nothing pushed.'
+                conn:
+                    quote: MetaFO can approve, as first officer, a task whose fresh validator passed and whose merge stays on the local main. ... For each one with a pass and your recommendation, the finalization and the merge into local main are approved; do them and record the actor agent:first-officer. Nothing is pushed.
+                    source: MetaFO to asr manager, intercom message c9d412c3-3fe6-461f-af21-0343506a9d27, 2026-12-13 21:52 PST
+              application:
+                target-stage: done
+                state: pending
 ---
 
 # Task B — caption display model, with the overlay and TUI as thin views
