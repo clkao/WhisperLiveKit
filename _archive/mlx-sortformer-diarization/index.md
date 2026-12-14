@@ -1,10 +1,10 @@
 ---
 title: "MLX-native Sortformer diarization backend"
-status: validation
+status: done
 source: "Probed and verified on integration branch: mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16 via mlx-audio streaming API"
 score: 0.8
 id: dgx5v2br6xbg8rqx2v15b2ke
-pr: "#450"
+pr: local-merge:27ef1fd
 worktree: .worktrees/wlk-diarization-mlx
 gates:
     version: 1
@@ -30,7 +30,10 @@ gates:
                     source: MetaFO to asr manager, intercom message c9d412c3-3fe6-461f-af21-0343506a9d27, 2026-12-13 21:52 PST
               application:
                 target-stage: done
-                state: pending
+                state: consumed
+verdict: PASSED
+completed: 2026-12-14T06:09:27Z
+archived: 2026-12-14T06:09:27Z
 ---
 
 # MLX-native Sortformer diarization backend
