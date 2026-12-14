@@ -1,6 +1,6 @@
 ---
 title: "B: caption display model + overlay/TUI as thin views (PR-B for #449)"
-status: validation
+status: done
 score: 0.85
 source: "split out of wlk-display-unification (A2) on 2026-11-08 when the entity was rescoped to PR #449 only. Material is parked on branch wlk/caption-display @ 513b6fa (the pre-trim state of the #449 branch)."
 id: 5m8t81vcnbbvafnjz2mehdjc
@@ -29,7 +29,12 @@ gates:
                     source: MetaFO to asr manager, intercom message c9d412c3-3fe6-461f-af21-0343506a9d27, 2026-12-13 21:52 PST
               application:
                 target-stage: done
-                state: pending
+                state: consumed
+mod-block:
+pr: local-merge:d6def32
+verdict: PASSED
+completed: 2026-12-14T06:09:03Z
+archived: 2026-12-14T06:09:03Z
 ---
 
 # Task B — caption display model, with the overlay and TUI as thin views
