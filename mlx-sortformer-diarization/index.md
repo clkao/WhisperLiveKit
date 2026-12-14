@@ -17,6 +17,20 @@ gates:
                 id: briefing:dgx5v2br6xbg8rqx2v15b2ke:validation:attempt-1:revision-1
                 digest: sha256:a1f0a259479ded9eb66a0990b633af778af02b135ce004534dc804352508fb2d
                 room-ref: '@review/validation/briefing-1'
+              resolution:
+                type: Resolution
+                id: resolution:spacedock:dgx5v2br6xbg8rqx2v15b2ke:validation:1
+                briefing: briefing:dgx5v2br6xbg8rqx2v15b2ke:validation:attempt-1:revision-1
+                by: agent:first-officer
+                at: "2026-12-14T06:08:10.130412Z"
+                decision: approve
+                reason: 'fresh validator re-run 2026-12-14 on branch wlk/diarization-mlx @ 27ef1fd: 16/16 tests in test_diarization_mlx_backend pass; full suite 3 failed/356 passed vs local main''s 8 failed/283 passed, failing-ID set a strict subset of main''s (no regression); uv lock --check exit 0 (407 packages). MERGED into local main as a --no-ff merge (61e2326, tree c81ecd3, no conflicts, no files deleted) and the merged tree was proved: 8 failed/436 passed/13 skipped, the same 8 IDs as the pre-merge baseline, 16 more passing. Upstream delivery note: PR #450 was CLOSED unmerged, so this is a local-only landing. Nothing pushed.'
+                conn:
+                    quote: For each one with a pass and your recommendation, the finalization and the merge into local main are approved; do them and record the actor agent:first-officer. Nothing is pushed.
+                    source: MetaFO to asr manager, intercom message c9d412c3-3fe6-461f-af21-0343506a9d27, 2026-12-13 21:52 PST
+              application:
+                target-stage: done
+                state: pending
 ---
 
 # MLX-native Sortformer diarization backend
